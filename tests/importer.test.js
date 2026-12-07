@@ -151,3 +151,63 @@ test('matchHeaders supports Capital and Wholesale Price aliases', async () => {
   assert.equal(importer.matchHeaders(['Alert Stock']).min_stock_alert, 0);
   assert.equal(importer.matchHeaders(['Stock Alert']).min_stock_alert, 0);
 });
+
+test('matchHeaders accepts Item, Count, Stocks, and Retail Pric aliases', async () => {
+  const importer = await import('../public/js/importer.js');
+  const map = importer.matchHeaders(['', 'Device / Model', 'Retail Pric', 'Stock Count']);
+  assert.equal(map.model_name, 1);
+  assert.equal(map.price_retail, 2);
+  assert.equal(map.stock_quantity, 3);
+
+  const map2 = importer.matchHeaders(['Item', 'Unit Price', 'Stocks']);
+  assert.equal(map2.model_name, 0);
+  assert.equal(map2.price_retail, 1);
+  assert.equal(map2.stock_quantity, 2);
+});
+
+test('parseCsv auto-detects semicolon/tab delimiters and strips UTF-8 BOM', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const vm = await import('node:vm');
+  const invSrc = fs.readFileSync(path.join(__dirname, '../public/js/views/inventory.js'), 'utf8');
+  const start = invSrc.indexOf('export function parseCsv');
+  const end = invSrc.indexOf('const IMPORT_REQUIRED');
+  const code = invSrc.slice(start, end).replace('export function', 'function');
+  const ctx = vm.createContext({});
+  vm.runInContext(code, ctx);
+
+  assert.deepEqual(
+    Array.from(ctx.parseCsv('\uFEFFDevice / Model;Retail Price;Stock Count\r\niph 12 mini lcd;2800;1\r\n'), r => Array.from(r)),
+    [['Device / Model', 'Retail Price', 'Stock Count'], ['iph 12 mini lcd', '2800', '1']]
+  );
+  assert.deepEqual(
+    Array.from(ctx.parseCsv('Device / Model\tRetail Price\tStock Count\niph 12 mini lcd\t2800\t1\n'), r => Array.from(r)),
+    [['Device / Model', 'Retail Price', 'Stock Count'], ['iph 12 mini lcd', '2800', '1']]
+  );
+});
+
+test('parseXlsx handles namespace prefixes and strips phonetic rPh text', async () => {
+  const { parseXlsx } = await import('../public/js/importer.js');
+  const entries = [
+    { name: 'xl/workbook.xml', data: Buffer.from('<x:workbook xmlns:x="x" xmlns:r="y"><x:sheets><x:sheet name="Parts" r:id="rId1"/></x:sheets></x:workbook>') },
+    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>') },
+    { name: 'xl/sharedStrings.xml', data: Buffer.from('<x:sst><x:si><x:t>Device / Model</x:t><x:rPh><x:t>ignored</x:t></x:rPh></x:si></x:sst>') },
+    { name: 'xl/worksheets/sheet1.xml', data: Buffer.from('<x:worksheet><x:row r="1"><x:c r="B1" t="s"><x:v>0</x:v></x:c><x:c r="C1" t="inlineStr"><x:is><x:t>Stock Count</x:t></x:is></x:c></x:row></x:worksheet>') },
+  ];
+  const parsed = await parseXlsx(buildZip(entries));
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0][0], undefined);
+  assert.equal(parsed[0][1], 'Device / Model');
+  assert.equal(parsed[0][2], 'Stock Count');
+});
+
+test('openImportPreview skips leading title rows and provides manual column mapping fallback', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const invSrc = fs.readFileSync(path.join(__dirname, '../public/js/views/inventory.js'), 'utf8');
+  assert.match(invSrc, /Skip leading title\/banner rows/);
+  assert.match(invSrc, /id="import-map-model"/);
+  assert.match(invSrc, /id="import-map-retail"/);
+  assert.match(invSrc, /id="import-map-stock"/);
+  assert.match(invSrc, /id="import-map-no-header"/);
+});

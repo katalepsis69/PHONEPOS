@@ -1500,7 +1500,28 @@ export async function bulkDeleteSelectedPrompt() {
 // ---- CSV import (client parse; the server applies every good row and
 // reports each refused one by number and reason) ----
 // Quoted-CSV state machine: handles quotes, embedded commas/quotes/newlines.
-export function parseCsv(text) {
+export function parseCsv(rawText) {
+  const text = String(rawText ?? '').replace(/^\uFEFF/, '');
+  // Auto-detect delimiter from the first non-empty line outside quotes so
+  // semicolon-separated Excel exports and TSV files parse like standard CSV.
+  let delim = ',';
+  const firstLineEnd = text.search(/\r?\n/);
+  const sampleLine = firstLineEnd >= 0 ? text.slice(0, firstLineEnd) : text;
+  let inQ = false, hasComma = false, hasSemi = false, hasTab = false;
+  for (let i = 0; i < sampleLine.length; i++) {
+    const ch = sampleLine[i];
+    if (ch === '"') inQ = !inQ;
+    else if (!inQ) {
+      if (ch === ',') hasComma = true;
+      else if (ch === ';') hasSemi = true;
+      else if (ch === '\t') hasTab = true;
+    }
+  }
+  if (!hasComma) {
+    if (hasSemi) delim = ';';
+    else if (hasTab) delim = '\t';
+  }
+
   const rows = [];
   let row = [], field = '', inQuotes = false;
   const endField = () => { row.push(field); field = ''; };
@@ -1518,7 +1539,7 @@ export function parseCsv(text) {
       } else field += c;
     } else if (c === '"') {
       inQuotes = true;
-    } else if (c === ',') {
+    } else if (c === delim) {
       endField();
     } else if (c === '\n' || c === '\r') {
       if (c === '\r' && text[i + 1] === '\n') i++;
@@ -1660,7 +1681,7 @@ export function renderImportPreviewTable() {
   const { rows, auto } = importState;
   const retPct = Number(S.shopSettings?.default_retail_markup_pct ?? 50);
   const whoPct = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
-  const dataRows = rows.slice(1);
+  const dataRows = importState.hasHeader === false ? rows : rows.slice(1);
   const swapBox = document.getElementById('import-swap-warning');
   if (swapBox) {
     const uBrands = new Set(dataRows.map(r => String(r[auto.brand] ?? '').trim().toLowerCase()).filter(Boolean)).size;
@@ -1740,17 +1761,35 @@ export function renderImportPreviewTable() {
 }
 
 export function openImportPreview(rows) {
-  if (!Array.isArray(rows) || rows.length < 2) {
+  if (!Array.isArray(rows) || rows.length < 1) {
     showToast('The file has no data rows', 'error');
     return;
   }
-  const header = Array.from(rows[0], h => String(h ?? '').trim());
+  const hasRequired = map => (map.model_name !== -1 || (map.item_name != null && map.item_name !== -1)) && map.stock_quantity !== -1;
+  let header = Array.from(rows[0], h => String(h ?? '').trim());
+  let auto = matchHeaders(header);
+
+  // Skip leading title/banner rows if an actual header row sits within the first 10 rows.
+  if (!hasRequired(auto) && rows.length > 1) {
+    const scanLimit = Math.min(rows.length, 10);
+    for (let i = 1; i < scanLimit; i++) {
+      const candidate = Array.from(rows[i], h => String(h ?? '').trim());
+      const candMap = matchHeaders(candidate);
+      if (hasRequired(candMap)) {
+        rows = rows.slice(i);
+        header = candidate;
+        auto = candMap;
+        break;
+      }
+    }
+  }
+
   ensureImportPreviewModal();
   const errBox = document.getElementById('import-errors');
   if (errBox) { errBox.innerHTML = ''; errBox.classList.add('hidden'); }
   importState = { rows, header, op_id: crypto.randomUUID(), applied: false };
-  const auto = matchHeaders(header);
   importState.auto = auto;
+  importState.hasHeader = true;
 
   const missing = IMPORT_REQUIRED.filter(col => {
     if (col === 'model_name' && auto.item_name != null && auto.item_name !== -1) return false;
@@ -1764,25 +1803,88 @@ export function openImportPreview(rows) {
 
   const retPct = Number(S.shopSettings?.default_retail_markup_pct ?? 50);
   const whoPct = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
+  const tipMsg = (t('inv.import_auto_note', 'Blank prices use store markup (%s% retail, %s% wholesale) for new parts, and for existing parts when their capital changed. Set in Settings > Store.'))
+    .replace('%s', retPct).replace('%s', whoPct);
+  const tipTextEl = document.getElementById('import-auto-price-tip-text');
+  if (tipTextEl) tipTextEl.textContent = tipMsg;
 
   if (missing.length > 0) {
+    const colCount = Math.max(header.length, ...(rows.slice(0, 5).map(r => r.length)));
+    const colLabel = idx => {
+      const letter = String.fromCharCode(65 + (idx % 26));
+      const sample = String(rows[0]?.[idx] ?? '').trim();
+      return sample ? `Col ${letter}: ${sample.slice(0, 28)}` : `Col ${letter} (empty)`;
+    };
+    const buildOpts = (selectedIdx, emptyLabel) => {
+      const opts = emptyLabel ? [`<option value="-1"${selectedIdx === -1 ? ' selected' : ''}>${escHtml(emptyLabel)}</option>`] : [];
+      for (let i = 0; i < colCount; i++) {
+        opts.push(`<option value="${i}"${selectedIdx === i ? ' selected' : ''}>${escHtml(colLabel(i))}</option>`);
+      }
+      return opts.join('');
+    };
     const missingNames = { model_name: 'Item Name or Device / Model', stock_quantity: 'Stock Count' };
     const missingLabels = missing.map(m => missingNames[m] || m.replace(/_/g, ' ')).join(', ');
+    const detectedList = header.map((h, i) => `${String.fromCharCode(65 + (i % 26))}: "${h || '(blank)'}"`).join(', ');
+
     warnBox.innerHTML = `
-      <p class="font-semibold">Missing required columns: ${escHtml(missingLabels)}</p>
-      <p class="mt-1">Required columns: Device / Model and Stock Count (plus optional Retail Price).</p>
-      <button type="button" id="import-download-sample-btn" class="btn-mini mt-2">Choose &amp; Download Template</button>
+      <p class="font-semibold">Auto-match missing: ${escHtml(missingLabels)}</p>
+      <p class="mt-0.5 text-[11px] opacity-90">Row 1 columns: ${escHtml(detectedList || 'none')}</p>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2">
+        <label class="text-[11px] block">
+          <span class="block font-semibold mb-0.5">Device / Model *</span>
+          <select id="import-map-model" class="select-sm w-full text-xs">${buildOpts(auto.model_name, 'Pick column...')}</select>
+        </label>
+        <label class="text-[11px] block">
+          <span class="block font-semibold mb-0.5">Retail Price</span>
+          <select id="import-map-retail" class="select-sm w-full text-xs">${buildOpts(auto.price_retail, 'None (skip / auto)')}</select>
+        </label>
+        <label class="text-[11px] block">
+          <span class="block font-semibold mb-0.5">Stock Count</span>
+          <select id="import-map-stock" class="select-sm w-full text-xs">${buildOpts(auto.stock_quantity, 'Default to 0')}</select>
+        </label>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 mt-2">
+        <label class="check text-xs cursor-pointer">
+          <input type="checkbox" id="import-map-no-header">
+          <span>First row is an item (no header row)</span>
+        </label>
+        <button type="button" id="import-download-sample-btn" class="btn-mini">Choose &amp; Download Template</button>
+      </div>
     `;
     warnBox.classList.remove('hidden');
     warnBox.querySelector('#import-download-sample-btn')?.addEventListener('click', () => openImportTemplateModal());
+
+    const syncManualMapping = () => {
+      importState.auto.model_name = Number(document.getElementById('import-map-model')?.value ?? -1);
+      importState.auto.price_retail = Number(document.getElementById('import-map-retail')?.value ?? -1);
+      importState.auto.stock_quantity = Number(document.getElementById('import-map-stock')?.value ?? -1);
+      importState.hasHeader = !document.getElementById('import-map-no-header')?.checked;
+      const dataLen = importState.hasHeader ? rows.length - 1 : rows.length;
+      const ready = importState.auto.model_name !== -1 && dataLen > 0;
+      tableWrap.classList.toggle('hidden', !ready);
+      tipBox.classList.toggle('hidden', !ready);
+      if (ready) {
+        renderImportPreviewTable();
+        okBtn.disabled = false;
+        okBtn.textContent = `Import ${dataLen} part(s)`;
+      } else {
+        document.getElementById('import-preview-note').textContent = `${dataLen} data row(s) detected.`;
+        okBtn.disabled = true;
+        okBtn.textContent = 'Select columns';
+      }
+    };
+    ['import-map-model', 'import-map-retail', 'import-map-stock', 'import-map-no-header'].forEach(id => {
+      document.getElementById(id)?.addEventListener('change', syncManualMapping);
+    });
     if (swapBox) { swapBox.innerHTML = ''; swapBox.classList.add('hidden'); }
-    tableWrap.classList.add('hidden');
-    tipBox.classList.add('hidden');
-    document.getElementById('import-preview-note').textContent = `${rows.length - 1} data row(s) detected.`;
-    okBtn.disabled = true;
-    okBtn.textContent = 'Missing columns';
     okBtn.onclick = null;
+    syncManualMapping();
     openModal('modal-import-preview');
+    return;
+  }
+
+  if (rows.length < 2) {
+    showToast('The file has no data rows', 'error');
     return;
   }
 
@@ -1803,10 +1905,6 @@ export function openImportPreview(rows) {
       reimportBox.classList.add('hidden');
     }
   }
-
-  const tipMsg = (t('inv.import_auto_note', 'Blank prices use store markup (%s% retail, %s% wholesale) for new parts, and for existing parts when their capital changed. Set in Settings > Store.'))
-    .replace('%s', retPct).replace('%s', whoPct);
-  document.getElementById('import-auto-price-tip-text').textContent = tipMsg;
 
   renderImportPreviewTable();
 
@@ -1829,7 +1927,8 @@ async function applyImport() {
   const auto = importState.auto || matchHeaders(importState.header);
   let rows;
   try {
-    rows = importState.rows.slice(1).map(r => {
+    const rawDataRows = importState.hasHeader === false ? importState.rows : importState.rows.slice(1);
+    rows = rawDataRows.map(r => {
       const obj = {};
       for (const [col, hdrIdx] of Object.entries(auto)) {
         if (hdrIdx === -1) continue;
@@ -1907,7 +2006,8 @@ async function applyImport() {
     showToast('Import failed: fix the highlighted rows and try again', 'error');
     if (btn) {
       btn.disabled = false;
-      btn.textContent = `Import ${importState.rows.length - 1} part(s)`;
+      const dataLen = importState.hasHeader === false ? importState.rows.length : importState.rows.length - 1;
+      btn.textContent = `Import ${dataLen} part(s)`;
     }
   } finally {
     importInFlight = false;

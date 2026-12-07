@@ -3,13 +3,13 @@
 Here is a simple summary of all the new features and improvements in this release, written for shop owners and cashiers.
 
 ### Highlights in this update:
-- Documentation: Updated interface text for "..." (docs/API_REFERENCE.md, docs/audit-2026-11-27.md)
-- Counter UI: Updated interface text for "inv.download_template", "Hybrid (All Active)", "PC & Electronics" (public/index.html, public/js/i18n.js, public/js/main.js, public/js/views/backoffice.js)
+- Documentation: Updated interface text for "..." (README.md, docs/API_REFERENCE.md, docs/audit-2026-11-27.md)
+- Counter UI: Updated interface text for "inv.download_template", "Hybrid (All Active)", "PC & Electronics" (public/index.html, public/js/i18n.js, public/js/main.js, public/js/views/backoffice.js and 1 more)
 - Security & Licensing: Updated markupPct, updateShopBrandUi, updateStoreMarkupPreview (public/js/auth.js)
-- Inventory & Import: Updated interface text for "Delete permanently", "Choose & Download Template", "Close" (public/js/views/inventory.js, src/inventory.js)
+- Inventory & Import: Updated interface text for "Delete permanently", "Choose & Download Template", "Close" (public/js/importer.js, public/js/views/inventory.js, src/inventory.js)
 - Reports & Analytics: Updated getExpectedCash (src/analytics.js)
 - Server & Database: Updated voidSale, /api/system/uninstall, /api/system/reset-everything (src/sales.js, src/server.js)
-- Quality & Tests: Updated test coverage for downloadImportTemplate defaults to 3-column simple CSV and offers full template as 2nd choice; POST /api/system/uninstall enforces manager-only role and password verification; buildUninstallScript handles installed service mode and portable mode safely (tests/profile-lanes.test.js, tests/remediation-final.test.js, tests/server.test.js, tests/template-chooser.test.js and 1 more)
+- Quality & Tests: Updated test coverage for matchHeaders accepts Item, Count, Stocks, and Retail Pric aliases; parseCsv auto-detects semicolon/tab delimiters and strips UTF-8 BOM; parseXlsx handles namespace prefixes and strips phonetic rPh text (tests/importer.test.js, tests/profile-lanes.test.js, tests/remediation-final.test.js, tests/server.test.js and 3 more)
 
 ---
 

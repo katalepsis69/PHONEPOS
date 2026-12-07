@@ -12,13 +12,13 @@ export const IMPORT_COLUMNS = ['brand', 'model_name', 'part_type', 'sku_barcode'
 // spreadsheets both import without friction.
 const HEADER_ALIASES = {
   brand: ['brand', 'manufacturer', 'make', 'brandname', 'providerbrand', 'providerorbrand'],
-  model_name: ['modelname', 'model', 'partname', 'name', 'productname', 'description', 'devicemodel', 'deviceormodel'],
-  part_type: ['parttype', 'type', 'category', 'part', 'partcategory', 'componenttype', 'categorytype', 'categoryortype'],
+  model_name: ['modelname', 'model', 'partname', 'name', 'productname', 'description', 'devicemodel', 'deviceormodel', 'devicemodels', 'item', 'items', 'part', 'parts', 'product', 'device', 'devices', 'models', 'title'],
+  part_type: ['parttype', 'type', 'category', 'partcategory', 'componenttype', 'categorytype', 'categoryortype'],
   sku_barcode: ['skubarcode', 'sku', 'barcode', 'code', 'upc', 'ean', 'productcode', 'servicecode'],
   cost_price: ['costprice', 'cost', 'unitcost', 'purchaseprice', 'buyprice', 'capital', 'capitalprice', 'puhunan'],
-  price_retail: ['priceretail', 'retail', 'retailprice', 'price', 'sellingprice', 'sellprice', 'srp'],
+  price_retail: ['priceretail', 'retail', 'retailprice', 'retailpric', 'price', 'sellingprice', 'sellprice', 'srp', 'unitprice', 'amount'],
   price_technician: ['pricetechnician', 'technician', 'technicianprice', 'techprice', 'wholesale', 'wholesaleprice'],
-  stock_quantity: ['stockquantity', 'stock', 'qty', 'quantity', 'stockqty', 'stockcount', 'stocktoadd', 'restockqty', 'onhand', 'stockonhand', 'qtyonhand'],
+  stock_quantity: ['stockquantity', 'stock', 'stocks', 'qty', 'quantity', 'stockqty', 'stockcount', 'stockcounts', 'stocktoadd', 'restockqty', 'onhand', 'stockonhand', 'qtyonhand', 'count', 'pcs', 'available', 'balance', 'qtyavailable', 'inventory'],
   min_stock_alert: ['minstockalert', 'minstock', 'lowstockalert', 'lowalert', 'reorderpoint', 'minimumstock', 'alertstock', 'stockalert', 'minalert'],
   supplier: ['supplier', 'vendor', 'distributor'],
   location: ['location', 'bin', 'shelf', 'rack', 'storagelocation', 'shelfbin', 'shelforbin', 'bencharea', 'benchorarea'],
@@ -123,28 +123,35 @@ async function readZipEntries(bytes) {
 export async function parseXlsx(buffer) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   const xml = {};
-  for (const { name, data } of await readZipEntries(bytes)) xml[name] = new TextDecoder().decode(data);
+  const xmlLower = {};
+  for (const { name, data } of await readZipEntries(bytes)) {
+    const decoded = new TextDecoder().decode(data);
+    xml[name] = decoded;
+    xmlLower[name.toLowerCase()] = decoded;
+  }
+  const getXml = p => xml[p] || xmlLower[String(p || '').toLowerCase()] || '';
 
   // First sheet, resolved through workbook rels — internal sheet file
   // numbering does not follow tab order in every producer.
-  const wb = xml['xl/workbook.xml'] || '';
-  const rels = xml['xl/_rels/workbook.xml.rels'] || '';
-  const rid = /r:id="([^"]+)"/.exec(/<sheet\b[^>]*>/i.exec(wb)?.[0] || '')?.[1];
-  const relationship = [...rels.matchAll(/<Relationship\b[^>]*>/g)]
+  const wb = getXml('xl/workbook.xml');
+  const rels = getXml('xl/_rels/workbook.xml.rels');
+  const rid = /r:id="([^"]+)"/.exec(/<(?:[a-z0-9]+:)?sheet\b[^>]*>/i.exec(wb)?.[0] || '')?.[1];
+  const relationship = [...rels.matchAll(/<(?:[a-z0-9]+:)?Relationship\b[^>]*>/g)]
     .find(m => /\bId="([^"]+)"/.exec(m[0])?.[1] === rid)?.[0];
   const target = relationship && /\bTarget="([^"]+)"/.exec(relationship)?.[1];
-  const sheetXml = target ? xml[`xl/${target.replace(/^\/?(xl\/)?/, '')}`] : xml['xl/worksheets/sheet1.xml'];
+  const sheetXml = target ? getXml(`xl/${target.replace(/^\/?(xl\/)?/, '')}`) : getXml('xl/worksheets/sheet1.xml');
   if (!sheetXml) throw new Error('No worksheet found inside the .xlsx file');
 
   const shared = [];
-  for (const m of (xml['xl/sharedStrings.xml'] || '').matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)) {
-    shared.push(m[1] ? [...m[1].matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(t => unescapeXml(t[1])).join('') : '');
+  for (const m of getXml('xl/sharedStrings.xml').matchAll(/<(?:[a-z0-9]+:)?si\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:[a-z0-9]+:)?si>)/g)) {
+    const cleanSi = m[1] ? m[1].replace(/<(?:[a-z0-9]+:)?rPh\b[\s\S]*?<\/(?:[a-z0-9]+:)?rPh>/g, '') : '';
+    shared.push(cleanSi ? [...cleanSi.matchAll(/<(?:[a-z0-9]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9]+:)?t>/g)].map(t => unescapeXml(t[1])).join('') : '');
   }
 
   const rows = [];
-  for (const m of sheetXml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+  for (const m of sheetXml.matchAll(/<(?:[a-z0-9]+:)?row\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9]+:)?row>/g)) {
     const row = [];
-    for (const c of m[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+    for (const c of m[1].matchAll(/<(?:[a-z0-9]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-z0-9]+:)?c>)/g)) {
       const attrs = c[1];
       const ref = /\br="([A-Z]+)\d+"/.exec(attrs)?.[1];
       const col = ref ? colIndex(ref) : row.length;
@@ -152,11 +159,11 @@ export async function parseXlsx(buffer) {
       const inner = c[2] || '';
       let v;
       if (t === 'inlineStr') {
-        v = [...inner.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(x => unescapeXml(x[1])).join('');
+        v = [...inner.matchAll(/<(?:[a-z0-9]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9]+:)?t>/g)].map(x => unescapeXml(x[1])).join('');
       } else if (t === 's') {
-        v = shared[Number(/<v[^>]*>([\s\S]*?)<\/v>/.exec(inner)?.[1] ?? -1)] ?? '';
+        v = shared[Number(/<(?:[a-z0-9]+:)?v[^>]*>([\s\S]*?)<\/(?:[a-z0-9]+:)?v>/.exec(inner)?.[1] ?? -1)] ?? '';
       } else {
-        v = unescapeXml(/<v[^>]*>([\s\S]*?)<\/v>/.exec(inner)?.[1] ?? '');
+        v = unescapeXml(/<(?:[a-z0-9]+:)?v[^>]*>([\s\S]*?)<\/(?:[a-z0-9]+:)?v>/.exec(inner)?.[1] ?? '');
       }
       row[col] = v;
     }

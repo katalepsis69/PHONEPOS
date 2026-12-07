@@ -3748,21 +3748,32 @@ input[type="password"]::-ms-clear {
 
 #pin-setup-overlay .setup-grid-2 {
   display: grid;
-  grid-template-columns: 1.2fr 1fr;
+  grid-template-columns: 1fr 1.15fr;
   gap: 8px;
 }
 
 #pin-setup-overlay .setup-grid-4 {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: 0.85fr 0.85fr 1.15fr 1.15fr;
   gap: 8px;
+  align-items: end;
 }
 
 #pin-setup-overlay .setup-options-row {
   display: grid;
-  grid-template-columns: 130px 110px minmax(0, 1fr);
+  grid-template-columns: 128px 132px minmax(0, 1fr);
   gap: 8px;
   align-items: stretch;
+}
+
+#pin-setup-overlay .field__label {
+  font-size: 0.6875rem !important;
+  letter-spacing: 0.03em !important;
+  white-space: nowrap;
+}
+
+#pin-setup-overlay .setup-options-row .seg {
+  height: 34px;
 }
 
 #pin-setup-overlay .setup-actions-row {
