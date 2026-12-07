@@ -62,13 +62,20 @@ dbTest('void after a credit refund names the RMA instead of claiming settled', (
   assert.doesNotMatch(err.message, /settled/i);
 });
 
-dbTest('deleting a sold part answers 409 and points at archive', (db) => {
+dbTest('deleting a sold part succeeds, unlinks inventory_id, and preserves receipt history', (db) => {
+  const { listInventory, getInventoryItem } = require('../src/inventory');
   seedPart(db);
   const sale = createSale(db, { payment_method: 'cash', items: [SALE], amount_paid: 50 });
-  const err = (() => { try { deleteInventoryItem(db, SALE.inventory_id, ctxMgr); } catch (e) { return e; } return null; })();
-  assert.ok(err, 'delete must be refused');
-  assert.strictEqual(err.statusCode, 409);
-  assert.match(err.message, /archive/i);
+  const beforeList = listInventory(db);
+  assert.strictEqual(beforeList[0].sold_count, 1);
+  assert.strictEqual(deleteInventoryItem(db, SALE.inventory_id, ctxMgr), true);
+  assert.strictEqual(getInventoryItem(db, SALE.inventory_id), null);
+  const line = db.prepare('SELECT inventory_id, item_name, total_price FROM sale_items WHERE sale_id = ?').get(sale.id);
+  assert.strictEqual(line.inventory_id, null);
+  assert.strictEqual(line.total_price, 50);
+  // Voiding the sale after the part was deleted must still succeed cleanly.
+  const voided = voidSale(db, sale.id, 'after delete', ctxMgr);
+  assert.strictEqual(voided.voided, 1);
 });
 
 dbTest('settlement op_id replay returns the same state and records one payment', (db) => {

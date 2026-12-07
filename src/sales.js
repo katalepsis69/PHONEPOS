@@ -264,6 +264,7 @@ function voidSale(db, saleId, reason, ctx = {}) {
     `).all(saleId);
     for (const rep of replacements) {
       if (!(rep.qty > 0)) continue;
+      if (!db.prepare('SELECT 1 FROM inventory WHERE id = ?').get(rep.replacement_inventory_id)) continue;
       db.prepare('UPDATE inventory SET stock_quantity = stock_quantity + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(rep.qty, rep.replacement_inventory_id);
       enqueueRow(db, 'inventory', rep.replacement_inventory_id);
       enqueueRow(db, 'stock_movements', Number(db.prepare('INSERT INTO stock_movements (inventory_id, delta, reason, note, ref, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(rep.replacement_inventory_id, rep.qty, 'void', r, sale.sale_code, new Date().toISOString()).lastInsertRowid));

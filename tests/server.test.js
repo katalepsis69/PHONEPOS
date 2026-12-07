@@ -1417,6 +1417,26 @@ serverTest('pair-cloud retries a 409 under a suffixed identity (cloned register)
   }
 });
 
+serverTest('POST /api/settings rejects an unknown business_type and keeps the active lane', async (baseUrl, db, auth) => {
+  auth = await ensurePinChanged(baseUrl, auth);
+  db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('business_type', 'phone')").run();
+  const bad = await fetch(`${baseUrl}/api/settings`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ business_type: 'phone_repair' })
+  });
+  assert.equal(bad.status, 400, 'an unknown lane is refused');
+  assert.equal(db.prepare("SELECT value FROM shop_settings WHERE key = 'business_type'").get().value, 'phone', 'the refused save leaves the stored lane alone');
+
+  const good = await fetch(`${baseUrl}/api/settings`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ business_type: 'Hybrid' })
+  });
+  assert.equal(good.status, 200, 'a valid lane still saves');
+  assert.equal(db.prepare("SELECT value FROM shop_settings WHERE key = 'business_type'").get().value, 'hybrid', 'the saved value is normalized');
+});
+
 serverTest('GET /api/settings never leaks the trial seal secret', async (baseUrl, db, auth) => {
   // Warm up the trial mint, then prove the stored secret is absent from the payload.
   const warmup = await fetch(`${baseUrl}/api/settings`, { headers: auth });

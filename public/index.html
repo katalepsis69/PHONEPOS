@@ -169,12 +169,12 @@
             <i class="ph ph-storefront w-3.5 h-3.5 text-[var(--txt-3)]" aria-hidden="true"></i>
             <select id="topbar-profile-switcher" class="select-sm topbar-profile__select"
               title="Switch active shop profile" aria-label="Active shop profile">
-              <option value="hybrid">Hybrid (All Active)</option>
-              <option value="pc">PC &amp; Electronics</option>
-              <option value="phone">Phone Repair</option>
-              <option value="grocery">Grocery &amp; Market</option>
-              <option value="retail">General Retail</option>
-              <option value="service">Service / Labor</option>
+              <option value="hybrid" data-i18n="profile.option_hybrid">Hybrid (All Active)</option>
+              <option value="pc" data-i18n="profile.option_pc">PC &amp; Electronics</option>
+              <option value="phone" data-i18n="profile.option_phone">Phone Repair</option>
+              <option value="grocery" data-i18n="profile.option_grocery">Grocery &amp; Market</option>
+              <option value="retail" data-i18n="profile.option_retail">General Retail</option>
+              <option value="service" data-i18n="profile.option_service">Service / Labor</option>
             </select>
           </span>
           <button type="button" id="draft-chip" class="draft-chip hidden" data-action="resume-draft"
@@ -615,7 +615,7 @@
               <span class="tools-end">
                 <span class="tools-btn-group" data-manager-only>
                   <button type="button" class="btn-mini" data-action="import-template"
-                    data-i18n-title="inv.download_template" title="Download template">
+                    data-i18n-title="inv.download_template" title="Choose and download import template">
                     <i class="ph ph-download-simple w-3.5 h-3.5"></i> Template
                   </button>
                   <button type="button" class="btn-mini" data-action="export-inventory-csv"
@@ -656,7 +656,7 @@
               <span id="inv-reorder-summary" class="reorder-summary"></span>
               <span class="flex-1"></span>
               <button type="button" class="btn-mini" data-action="reorder-match-sold" title="Set order quantities to replace all units sold in this window">
-                <i class="ph ph-arrows-clockwise w-3.5 h-3.5"></i> <span>Match sold</span>
+                <i class="ph ph-arrows-clockwise w-3.5 h-3.5"></i> <span data-i18n="inv.reorder_match_sold">Match sold</span>
               </button>
               <button type="button" class="btn-mini" data-action="export-reorder-csv" data-manager-only title="Export reorder items to CSV matching import template">
                 <i class="ph ph-download-simple w-3.5 h-3.5"></i> <span data-i18n="inv.reorder_export">Export CSV</span>
@@ -665,7 +665,7 @@
                 <i class="ph ph-clipboard-text w-3.5 h-3.5"></i> <span data-i18n="inv.reorder_copy">Copy order</span>
               </button>
               <button type="button" class="btn-primary btn-mini" data-action="receive-reorder" data-manager-only title="Receive the ordered quantities above into inventory stock">
-                <i class="ph ph-package w-3.5 h-3.5"></i> <span>Receive stock</span>
+                <i class="ph ph-package w-3.5 h-3.5"></i> <span data-i18n="inv.reorder_receive">Receive stock</span>
               </button>
             </div>
             <div id="inv-reorder-content" class="overflow-y-auto max-h-96"></div>
@@ -1523,12 +1523,12 @@
                   </div>
                   <div class="field mb-0">
                     <select id="settings-business-type" class="select-sm text-xs py-1">
-                      <option value="hybrid">Hybrid (All Active)</option>
-                      <option value="pc">PC &amp; Electronics</option>
-                      <option value="phone">Phone Repair</option>
-                      <option value="grocery">Grocery &amp; Market</option>
-                      <option value="retail">General Retail</option>
-                      <option value="service">Service / Labor</option>
+                      <option value="hybrid" data-i18n="profile.option_hybrid">Hybrid (All Active)</option>
+                      <option value="pc" data-i18n="profile.option_pc">PC &amp; Electronics</option>
+                      <option value="phone" data-i18n="profile.option_phone">Phone Repair</option>
+                      <option value="grocery" data-i18n="profile.option_grocery">Grocery &amp; Market</option>
+                      <option value="retail" data-i18n="profile.option_retail">General Retail</option>
+                      <option value="service" data-i18n="profile.option_service">Service / Labor</option>
                     </select>
                   </div>
                 </div>
@@ -2182,6 +2182,19 @@
                   <p class="foot-note pt-1 border-t border-[var(--line-soft)]">Checks automatically while idle; installs with binary SHA-256 verification.</p>
                 </div>
               </div>
+
+              <div id="settings-uninstall-card" data-manager-only
+                class="p-3 rounded-lg border border-[var(--danger)] bg-[var(--danger-bg)] flex flex-wrap items-center justify-between gap-3">
+                <div class="min-w-0 space-y-0.5">
+                  <span class="field__label text-[var(--danger)] font-semibold flex items-center gap-1.5">
+                    <i class="ph ph-trash w-4 h-4"></i> Uninstall or Reset Everything
+                  </span>
+                  <p class="foot-note">Uninstall the entire app and data, or reset all shop records to factory defaults. Requires manager password.</p>
+                </div>
+                <button type="button" id="btn-uninstall-all" data-action="uninstall-everything" class="btn-mini btn-mini--danger shrink-0">
+                  <i class="ph ph-trash w-3.5 h-3.5"></i> Uninstall / Reset
+                </button>
+              </div>
             </div>
             <div class="settings-pane__foot">
               <span class="foot-note mr-auto">Every action here is written to the audit log.</span>
@@ -2527,7 +2540,7 @@
 
         <!-- 5. Delete panel -->
         <div id="bulk-panel-delete" class="space-y-2 hidden">
-          <p class="foot-note" data-i18n="bulk.delete_info">Permanently removes the selected parts and their stock ledgers. Parts that appear in sold receipts are skipped; archive those instead to keep sales history accurate.</p>
+          <p class="foot-note" data-i18n="bulk.delete_info">Permanently removes the selected parts and their stock ledgers. If any item has recorded sales, past receipts and sales history stay intact.</p>
         </div>
 
         <div class="modal-card__foot">

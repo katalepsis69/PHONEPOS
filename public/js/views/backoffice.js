@@ -1,7 +1,7 @@
 import { S } from '../state.js';
 import { t } from '../i18n.js';
 import { closeModal, confirmModal, describeLoadFailure, escHtml, fmtMoney, formatDateOnly, formatDateTime, inputModal, openModal, showSkeleton, showToast, updateTablePager, warrantyDays } from '../ui.js';
-import { hasElevation, requireManagerPin, syncCloudUi } from '../auth.js';
+import { hasElevation, isStaff, requireManagerPin, syncCloudUi } from '../auth.js';
 import { autoPrintEnabled, formatPhPhone, loadCustomerSuggestions, loadPosCatalog } from '../views/pos.js';
 import { autoPrintSlip, printCustomerSoa, printPeriodSummary, printSlip, printZReadSlip, renderReceipt, renderSettlementReceipt, shopIdentityIsPlaceholder } from '../receipts.js';
 import { renderTrendChart } from '../chart.js';
@@ -2345,6 +2345,152 @@ export async function downloadBackup() {
   } catch (err) {
     showToast(`Error creating backup download: ${err.message}`, 'error');
   }
+}
+
+function ensureUninstallResetModal() {
+  if (document.getElementById('modal-uninstall-reset')) return;
+  document.body.insertAdjacentHTML('beforeend', `
+    <div id="modal-uninstall-reset" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden p-4"
+      role="dialog" aria-modal="true" aria-labelledby="uninstall-reset-title">
+      <div class="modal-card w-full max-w-md">
+        <div class="modal-card__head">
+          <h3 id="uninstall-reset-title" class="modal-card__title"><i class="ph ph-warning-circle w-4 h-4 text-[var(--danger)]"></i> Uninstall or Reset Everything</h3>
+          <button type="button" id="uninstall-reset-x" class="modal-card__x" aria-label="Close">
+            <i class="ph ph-x w-4 h-4"></i>
+          </button>
+        </div>
+        <form id="form-uninstall-reset" class="modal-card__body space-y-3">
+          <p class="foot-note">Choose an action and enter your Manager PIN / password to continue.</p>
+          <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
+            <input type="radio" name="uninstall-reset-choice" value="uninstall" checked class="mt-1 shrink-0">
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-xs font-semibold text-[var(--txt)]">1. Uninstall Everything</span>
+                <span class="tag tag--danger text-[11px]">Default</span>
+              </div>
+              <p class="foot-note">Removes TechParts POS, background service, shop database, backups, and logs.</p>
+            </div>
+          </label>
+          <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
+            <input type="radio" name="uninstall-reset-choice" value="reset" class="mt-1 shrink-0">
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <span class="text-xs font-semibold text-[var(--txt)] block">2. Reset Everything</span>
+              <p class="foot-note">Wipes all parts, sales, customers, staff, settings, and backups, and resets Manager PIN to 1234. Keeps the app installed.</p>
+            </div>
+          </label>
+          <div class="field">
+            <label class="field__label" for="uninstall-reset-pin">Manager password / PIN *</label>
+            <input type="password" id="uninstall-reset-pin" required autocomplete="off"
+              data-lpignore="true" data-1p-ignore="true" placeholder="Enter manager PIN"
+              class="w-full px-3 py-2 text-xs font-mono">
+          </div>
+          <p id="uninstall-reset-error" class="text-xs stock--out hidden" role="status"></p>
+          <div class="modal-card__foot px-0 pb-0 pt-1">
+            <button type="button" id="uninstall-reset-cancel" class="btn-quiet">Cancel</button>
+            <button type="submit" id="uninstall-reset-submit" class="btn-primary btn-primary--danger">Continue</button>
+          </div>
+        </form>
+      </div>
+    </div>`);
+
+  const modal = document.getElementById('modal-uninstall-reset');
+  document.getElementById('uninstall-reset-x')?.addEventListener('click', () => closeModal('modal-uninstall-reset'));
+  document.getElementById('uninstall-reset-cancel')?.addEventListener('click', () => closeModal('modal-uninstall-reset'));
+  modal?.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      closeModal('modal-uninstall-reset');
+    }
+  });
+  document.getElementById('form-uninstall-reset')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (isStaff()) return;
+    const choice = modal.querySelector('input[name="uninstall-reset-choice"]:checked')?.value || 'uninstall';
+    const pinInput = document.getElementById('uninstall-reset-pin');
+    const errEl = document.getElementById('uninstall-reset-error');
+    const cleanPin = String(pinInput?.value || '').trim();
+    if (!cleanPin) {
+      if (errEl) { errEl.textContent = 'Manager password / PIN is required.'; errEl.classList.remove('hidden'); }
+      pinInput?.focus();
+      return;
+    }
+    errEl?.classList.add('hidden');
+    const isReset = choice === 'reset';
+    const ok = await confirmModal(
+      isReset
+        ? 'This will erase ALL inventory, sales, customers, staff, settings, and backups, and reset the Manager PIN to 1234. This cannot be undone.'
+        : 'This will permanently uninstall TechParts POS and delete ALL shop records, database files, backups, and logs. This cannot be undone.',
+      {
+        title: isReset ? 'Reset everything to factory defaults?' : 'Uninstall everything permanently?',
+        yes: isReset ? 'Reset Everything' : 'Uninstall Everything',
+        danger: true
+      }
+    );
+    if (!ok) return;
+    const btn = document.getElementById('uninstall-reset-submit');
+    if (btn) btn.disabled = true;
+    try {
+      const endpoint = isReset ? '/api/system/reset-everything' : '/api/system/uninstall';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: cleanPin, confirm: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (errEl) { errEl.textContent = data.error || 'Action failed'; errEl.classList.remove('hidden'); }
+        showToast(data.error || 'Action failed', 'error');
+        return;
+      }
+      if (data.runningInDev) {
+        showToast(data.message || 'Uninstall is only available in installed/packaged builds.', 'info');
+        closeModal('modal-uninstall-reset');
+        return;
+      }
+      closeModal('modal-uninstall-reset');
+      closeModal('modal-settings');
+      if (isReset) {
+        try {
+          sessionStorage.clear();
+          Object.keys(localStorage).forEach(k => { if (k.startsWith('techparts_')) localStorage.removeItem(k); });
+        } catch (_) {}
+        showToast('Everything reset to factory defaults. Reloading…', 'success');
+        setTimeout(() => window.location.reload(), 600);
+        return;
+      }
+      document.body.innerHTML = `
+        <div style="min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #0b1120; color: #f1f5f9; font-family: sans-serif; padding: 24px;">
+          <div style="max-width: 440px; text-align: center; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 32px;">
+            <h2 style="font-size: 1.25rem; font-weight: 700; margin-bottom: 8px;">TechParts POS Uninstalled</h2>
+            <p style="color: #94a3b8; font-size: 0.875rem; margin-bottom: 12px;">The application, background service, shop database, backups, and logs are being removed.</p>
+            <p style="color: #64748b; font-size: 0.75rem; margin-bottom: 0;">You can now close this browser window.</p>
+          </div>
+        </div>`;
+      try { window.close(); } catch (_) {}
+    } catch (err) {
+      if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+      showToast(`Failed: ${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
+export async function uninstallEverything() {
+  if (isStaff()) return;
+  if (!hasElevation()) {
+    requireManagerPin('Enter manager PIN to access uninstall and reset', () => uninstallEverything());
+    return;
+  }
+  ensureUninstallResetModal();
+  const modal = document.getElementById('modal-uninstall-reset');
+  const uninstallRadio = modal?.querySelector('input[name="uninstall-reset-choice"][value="uninstall"]');
+  if (uninstallRadio) uninstallRadio.checked = true;
+  const pinInput = document.getElementById('uninstall-reset-pin');
+  if (pinInput) pinInput.value = '';
+  document.getElementById('uninstall-reset-error')?.classList.add('hidden');
+  openModal('modal-uninstall-reset');
+  setTimeout(() => pinInput?.focus(), 60);
 }
 
 export async function shutdownServer() {

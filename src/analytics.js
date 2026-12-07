@@ -14,9 +14,11 @@ function getExpectedCash(db, fromIso, toIso) {
   return bucketsFor(db, 'datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)', [from, to]).expected_cash;
 }
 
-// Actionable low-stock rule shared across standing KPIs, reorder, and inventory filters:
-// zero-quantity catalog entries that have never been stocked or sold are price-list rows,
-// not active shortages; once stocked or sold down to zero, they alert like any shortage.
+// Reorder's actionable low-stock rule: zero-quantity catalog entries that have
+// never been stocked or sold are price-list rows, not restock targets; once
+// stocked or sold down to zero they alert like any shortage. Standing KPIs and
+// the inventory low-stock filter deliberately count zero rows too, with
+// unstocked_catalog_count as the breakdown; tests pin both behaviors.
 const EVER_STOCKED_SQL = alias => `(EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.inventory_id = ${alias}.id) OR EXISTS (SELECT 1 FROM sale_items si WHERE si.inventory_id = ${alias}.id))`;
 const BELOW_MIN_SQL = alias => `(${alias}.stock_quantity <= ${alias}.min_stock_alert AND (${alias}.stock_quantity > 0 OR ${EVER_STOCKED_SQL(alias)}))`;
 

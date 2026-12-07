@@ -3,7 +3,7 @@ import { closeModal, confirmModal, describeLoadFailure, escHtml, fmtMoney, forma
 import { clearInventorySelection, loadInventoryTable, refreshInventoryBadge, renderInvBrandFilter, renderInventoryMetrics, renderInventoryTable, renderPartTypeOptions, setAddItemTemplate } from './views/inventory.js';
 import { syncAppearanceModal } from './theme.js';
 import { loadPosCatalog, populateDeviceDatalist, renderBrandChips, renderCategoryOptions, renderPartsTable } from './views/pos.js';
-import { applyLanguage, setBusinessProfile } from './i18n.js';
+import { applyLanguage, setBusinessProfile, t } from './i18n.js';
 
 // Session / role state. Token lives in memory + sessionStorage (survives F5,
 // dies on tab close). Elevation rides the same storage with a 15-min TTL
@@ -567,18 +567,9 @@ export function updateShopBrandUi() {
   const railName = document.getElementById('rail-shop-name') || document.querySelector('.rail-word');
   if (railName) railName.textContent = brandName;
 
-  const profileLabels = {
-    phone: 'Phone Repair & POS',
-    pc: 'PC & Electronics POS',
-    grocery: 'Grocery & Market POS',
-    retail: 'General Retail POS',
-    service: 'Service & Labor POS',
-    hybrid: 'Sales & Service POS'
-  };
-  const railSub = document.querySelector('.rail-sub');
-  if (railSub) {
-    railSub.textContent = profileLabels[S.shopSettings.business_type || 'hybrid'] || 'Sales & Service POS';
-  }
+  // The rail subtitle is owned by applyLanguage through PROFILE_VOCAB's
+  // nav.rail_sub; overriding it here with a literal would flip it back to
+  // English on every Settings open in Tagalog mode.
 
   document.title = S.shopSettings.gcash_name ? `${S.shopSettings.gcash_name} — POS` : 'TechParts POS — repair counter';
 
@@ -641,31 +632,42 @@ export function updateShopBrandUi() {
   syncCloudUi();
 }
 
+function markupPct(id, fallback) {
+  const raw = document.getElementById(id)?.value;
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 export function updateStoreMarkupPreview() {
   const el = document.getElementById('settings-markup-preview');
   if (!el) return;
-  const rPct = Number(document.getElementById('settings-default-retail-markup')?.value ?? S.shopSettings.default_retail_markup_pct ?? 50);
-  const wPct = Number(document.getElementById('settings-default-wholesale-markup')?.value ?? S.shopSettings.default_wholesale_markup_pct ?? 20);
-  const safeR = Number.isFinite(rPct) && rPct >= 0 ? rPct : 50;
-  const safeW = Number.isFinite(wPct) && wPct >= 0 ? wPct : 20;
+  const safeR = markupPct('settings-default-retail-markup', Number(S.shopSettings.default_retail_markup_pct ?? 50) || 50);
+  const safeW = markupPct('settings-default-wholesale-markup', Number(S.shopSettings.default_wholesale_markup_pct ?? 20) || 20);
   const retailEx = 1000 * (1 + safeR / 100);
   const wholeEx = 1000 * (1 + safeW / 100);
-  el.textContent = `Example ${fmtMoney(1000)} capital -> ${fmtMoney(retailEx)} retail (+${safeR}%) / ${fmtMoney(wholeEx)} wholesale (+${safeW}%)`;
+  el.textContent = t('settings.markup_example', 'Example %s capital -> %s retail (+%s%) / %s wholesale (+%s%)')
+    .replace('%s', fmtMoney(1000))
+    .replace('%s', fmtMoney(retailEx))
+    .replace('%s', safeR)
+    .replace('%s', fmtMoney(wholeEx))
+    .replace('%s', safeW);
 }
 
 function updateStorePresetSummary(preset) {
   const el = document.getElementById('settings-profile-summary');
   if (!el) return;
   const map = {
-    phone: ['Phone parts catalog', 'Repair bench & claim stub', 'Integer stock'],
-    pc: ['PC & electronics catalog', 'Repair bench & claim stub', 'Serial tracking'],
-    grocery: ['Grocery & dry goods', 'Fractional weights / qty', 'Direct counter checkout'],
-    retail: ['General retail catalog', 'Direct counter checkout', 'Barcode labels'],
-    service: ['Service & labor catalog', 'Repair bench & claim stub', 'Fee & labor items'],
-    hybrid: ['All categories', 'Repair bench', 'Fractional qty', 'Serial tracking']
+    phone: ['profile.workflow_phone', 'Phone parts catalog|Repair bench & claim stub|Integer stock'],
+    pc: ['profile.workflow_pc', 'PC & electronics catalog|Repair bench & claim stub|Serial tracking'],
+    grocery: ['profile.workflow_grocery', 'Grocery & dry goods|Fractional weights / qty|Direct counter checkout'],
+    retail: ['profile.workflow_retail', 'General retail catalog|Direct counter checkout|Barcode labels'],
+    service: ['profile.workflow_service', 'Service & labor catalog|Repair bench & claim stub|Fee & labor items'],
+    hybrid: ['profile.workflow_hybrid', 'All categories|Repair bench|Fractional qty|Serial tracking']
   };
-  const chips = map[preset] || map.hybrid;
-  el.innerHTML = '<span class="font-semibold text-[var(--txt-2)] mr-1">Enabled workflow:</span>' +
+  const [key, fallback] = map[preset] || map.hybrid;
+  const chips = t(key, fallback).split('|');
+  el.innerHTML = `<span class="font-semibold text-[var(--txt-2)] mr-1">${escHtml(t('profile.workflow_label', 'Enabled workflow:'))}</span>` +
     chips.map(c => `<span class="tag">${escHtml(c)}</span>`).join('');
 }
 
@@ -775,7 +777,7 @@ export async function switchActiveBusinessProfile(nextPreset) {
 
   if (!hasElevation()) {
     if (topSwitcher) topSwitcher.value = prevMode;
-    requireManagerPin('Enter manager PIN to switch active store profile', () => {
+    requireManagerPin(t('profile.pin_prompt', 'Enter manager PIN to switch active store profile'), () => {
       switchActiveBusinessProfile(preset);
     });
     return;
@@ -793,14 +795,19 @@ export async function switchActiveBusinessProfile(nextPreset) {
     const savedData = await res.json().catch(() => ({}));
     if (!res.ok) {
       if (topSwitcher) topSwitcher.value = prevMode;
+      // The server answers the factory-PIN refusal with the same elevation code
+      // as a lapsed session (src/server.js factoryPinDenied), so the client
+      // state decides: while the factory PIN is live the PIN setup screen is
+      // the only action that can unblock this save.
+      if (res.status === 403 && S.shopSettings?.pin_change_required) {
+        enforcePinSetup();
+        return;
+      }
       if (res.status === 403 && (savedData.code === 'elevation_required' || /manager/i.test(savedData.error || ''))) {
-        requireManagerPin('Enter manager PIN to switch active store profile', () => {
+        requireManagerPin(t('profile.pin_prompt', 'Enter manager PIN to switch active store profile'), () => {
           switchActiveBusinessProfile(preset);
         });
         return;
-      }
-      if (res.status === 403 && savedData.code === 'factory_pin_required') {
-        enforcePinSetup();
       }
       throw new Error(savedData.error || 'Failed to switch store profile');
     }
@@ -811,17 +818,19 @@ export async function switchActiveBusinessProfile(nextPreset) {
     applyBusinessModeUi();
     refreshProfileViews();
     const labels = {
-      hybrid: 'Hybrid (All Active)',
-      pc: 'PC & Electronics',
-      phone: 'Phone Repair',
-      grocery: 'Grocery & Market',
-      retail: 'General Retail',
-      service: 'Service / Labor'
+      hybrid: ['profile.option_hybrid', 'Hybrid (All Active)'],
+      pc: ['profile.option_pc', 'PC & Electronics'],
+      phone: ['profile.option_phone', 'Phone Repair'],
+      grocery: ['profile.option_grocery', 'Grocery & Market'],
+      retail: ['profile.option_retail', 'General Retail'],
+      service: ['profile.option_service', 'Service / Labor']
     };
-    showToast(`Active profile: ${labels[preset] || preset}`, 'success');
+    const [labelKey, labelFallback] = labels[preset] || [null, preset];
+    const label = labelKey ? t(labelKey, labelFallback) : labelFallback;
+    showToast(t('profile.switched', 'Active profile: %s').replace('%s', label), 'success');
   } catch (err) {
     if (topSwitcher) topSwitcher.value = prevMode;
-    showToast(`Could not switch profile: ${err.message}`, 'error');
+    showToast(t('profile.switch_failed', 'Could not switch profile: %s').replace('%s', err.message), 'error');
   }
 }
 
@@ -2367,6 +2376,8 @@ const ACTION_LABELS = {
   'security staff_create':       'Staff added',
   'security staff_reset_pin':    'Staff PIN reset',
   'security staff_deactivate':   'Staff deactivated',
+  'security uninstall_failed':   'Uninstall wrong PIN',
+  'security reset_everything_failed': 'Reset wrong PIN',
   'security report_login':       'Report page signed in',
   'security report_login_failed':'Report page wrong PIN',
   // sale / receipt
@@ -2407,6 +2418,8 @@ const ACTION_LABELS = {
   'system export':               'Data exported',
   'system shutdown':             'Server shut down',
   'system reset_demo':           'Demo data reset',
+  'system reset_everything':     'Factory reset everything',
+  'system uninstall':            'System uninstalled',
   'system update_apply':         'App update applied',
 };
 

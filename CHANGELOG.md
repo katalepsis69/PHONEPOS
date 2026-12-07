@@ -4,6 +4,19 @@ All notable changes to TechParts POS and Phone Repair Management System are docu
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [v1.6] - 2026-12-07
+
+### Highlights & Changes
+<!-- AUTO-GENERATED:START -->
+- Documentation: Updated interface text for "..." (README.md, docs/API_REFERENCE.md, docs/audit-2026-11-27.md)
+- Counter UI: Updated interface text for "inv.download_template", "Hybrid (All Active)", "PC & Electronics" (public/index.html, public/js/i18n.js, public/js/main.js, public/js/views/backoffice.js)
+- Security & Licensing: Updated markupPct, updateShopBrandUi, updateStoreMarkupPreview (public/js/auth.js)
+- Inventory & Import: Updated interface text for "Delete permanently", "Choose & Download Template", "Close" (public/js/views/inventory.js, src/inventory.js)
+- Reports & Analytics: Updated getExpectedCash (src/analytics.js)
+- Server & Database: Updated voidSale, /api/system/uninstall, /api/system/reset-everything (src/sales.js, src/server.js)
+- Quality & Tests: Updated test coverage for downloadImportTemplate defaults to 3-column simple CSV and offers full template as 2nd choice; POST /api/system/uninstall enforces manager-only role and password verification; buildUninstallScript handles installed service mode and portable mode safely (tests/profile-lanes.test.js, tests/remediation-final.test.js, tests/server.test.js, tests/template-chooser.test.js and 1 more)
+<!-- AUTO-GENERATED:END -->
+
 ## [v1.5] - 2026-11-18
 
 ### Highlights & Changes

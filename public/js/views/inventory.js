@@ -982,7 +982,7 @@ export function renderInventoryTable(items) {
             ${canEditParts ? (item.archived
               ? `<button data-action="unarchive-part" data-part-id="${item.id}" class="btn-mini btn-inv-action" title="Restore this part to the active catalog" aria-label="Unarchive part"><i class="ph ph-arrow-u-up-left w-3.5 h-3.5"></i> Unarch</button>`
               : `<button data-action="archive-part" data-part-id="${item.id}" class="btn-mini btn-mini--danger btn-inv-action" title="Archive: hide from catalog and POS, keep stock and history" aria-label="Archive part"><i class="ph ph-archive w-3.5 h-3.5"></i> Arch</button>`) : ''}
-            ${canEditParts ? `<button data-action="delete-part" data-part-id="${item.id}" class="btn-mini btn-mini--danger btn-inv-action" title="Delete permanently (parts in sold receipts must be archived instead)" aria-label="Delete part"><i class="ph ph-trash w-3.5 h-3.5"></i> Del</button>` : ''}
+            ${canEditParts ? `<button data-action="delete-part" data-part-id="${item.id}" class="btn-mini btn-mini--danger btn-inv-action" title="Delete permanently" aria-label="Delete part"><i class="ph ph-trash w-3.5 h-3.5"></i> Del</button>` : ''}
           </span>
         </td>
       </tr>
@@ -1407,17 +1407,49 @@ export async function archiveInventoryItemPrompt(id, isArchived) {
   }
 }
 
-// ---- Hard delete (sold parts are refused server-side; archive keeps history) ----
+function buildDeleteConfirmOptions(items) {
+  const list = items.filter(Boolean);
+  const withSales = list.filter(i => Number(i.sold_count || 0) > 0);
+  const totalSales = withSales.reduce((sum, i) => sum + Number(i.sold_count || 0), 0);
+  if (list.length <= 1) {
+    const item = list[0];
+    const label = item ? (item.item_name || `${item.brand} ${item.model_name} - ${item.part_type}`) : 'This item';
+    if (totalSales > 0) {
+      return {
+        message: `${label} has ${totalSales} recorded sale(s). Deleting it removes it from inventory permanently, while past sales receipts and history stay intact.`,
+        title: 'Delete item with sales?',
+        yes: 'Delete anyway'
+      };
+    }
+    return {
+      message: `${label} will be permanently deleted, including its stock ledger.`,
+      title: 'Delete item permanently?',
+      yes: 'Delete'
+    };
+  }
+  if (withSales.length > 0) {
+    return {
+      message: `${list.length} item(s) will be permanently deleted, including their stock ledgers. ${withSales.length} of these item(s) have ${totalSales} recorded sale(s); past receipts and sales history stay intact.`,
+      title: 'Delete selected items with sales?',
+      yes: 'Delete anyway'
+    };
+  }
+  return {
+    message: `${list.length} item(s) will be permanently deleted, including their stock ledgers.`,
+    title: 'Delete selected items?',
+    yes: 'Delete'
+  };
+}
+
+// ---- Hard delete (unlinks sale_items.inventory_id so receipt snapshots stay intact) ----
 export async function deleteInventoryItemPrompt(id) {
   if (!hasElevation()) {
     requireManagerPin('Enter manager PIN to delete parts', () => deleteInventoryItemPrompt(id));
     return;
   }
   const item = S.inventoryRowsCache.find(i => i.id === id);
-  const label = item ? (item.item_name || `${item.brand} ${item.model_name} - ${item.part_type}`) : 'This item';
-  const ok = await confirmModal(
-    `${label} will be permanently deleted, including its stock ledger. Items that appear in sold receipts cannot be deleted; archive those instead.`,
-    { title: 'Delete item permanently?', yes: 'Delete', danger: true });
+  const copy = buildDeleteConfirmOptions([item]);
+  const ok = await confirmModal(copy.message, { title: copy.title, yes: copy.yes, danger: true });
   if (!ok) return;
   try {
     const res = await fetch(`/api/inventory/${id}`, { method: 'DELETE' });
@@ -1444,9 +1476,9 @@ export async function bulkDeleteSelectedPrompt() {
     showToast(t('bulk.none_selected', 'Select one or more items first'), 'error');
     return;
   }
-  const ok = await confirmModal(
-    `${ids.length} item(s) will be permanently deleted, including their stock ledgers. Items that appear in sold receipts are skipped; archive those instead.`,
-    { title: 'Delete selected items?', yes: 'Delete', danger: true });
+  const byId = new Map((S.inventoryRowsCache || []).map(i => [Number(i.id), i]));
+  const copy = buildDeleteConfirmOptions(ids.map(id => byId.get(Number(id)) || { id }));
+  const ok = await confirmModal(copy.message, { title: copy.title, yes: copy.yes, danger: true });
   if (!ok) return;
   try {
     const res = await fetch('/api/inventory/bulk-edit', {
@@ -1459,8 +1491,7 @@ export async function bulkDeleteSelectedPrompt() {
     clearInventorySelection();
     loadInventoryTable();
     loadPosCatalog();
-    const skippedNote = data.skipped ? ` ${data.skipped} skipped (in sold receipts; archive instead).` : '';
-    showToast(`Deleted ${data.updated} item(s).${skippedNote}`, data.skipped ? 'warning' : 'success');
+    showToast(`Deleted ${data.updated} item(s).`, 'success');
   } catch (err) {
     showToast(`${t('bulk.failed', 'Bulk edit failed')}: ${err.message}`, 'error');
   }
@@ -1735,17 +1766,15 @@ export function openImportPreview(rows) {
   const whoPct = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
 
   if (missing.length > 0) {
-    const activeMode = (typeof S !== 'undefined' && S.shopSettings?.business_type) || 'phone';
-    const tplFilename = `${PROFILE_TEMPLATE_SLUGS[activeMode] || 'phone-repair'}-import-template.csv`;
     const missingNames = { model_name: 'Item Name or Device / Model', stock_quantity: 'Stock Count' };
     const missingLabels = missing.map(m => missingNames[m] || m.replace(/_/g, ' ')).join(', ');
     warnBox.innerHTML = `
       <p class="font-semibold">Missing required columns: ${escHtml(missingLabels)}</p>
-      <p class="mt-1">Make sure your headers match the ${escHtml(tplFilename)} format.</p>
-      <button type="button" id="import-download-sample-btn" class="btn-mini mt-2">Download ${escHtml(tplFilename)}</button>
+      <p class="mt-1">Required columns: Device / Model and Stock Count (plus optional Retail Price).</p>
+      <button type="button" id="import-download-sample-btn" class="btn-mini mt-2">Choose &amp; Download Template</button>
     `;
     warnBox.classList.remove('hidden');
-    warnBox.querySelector('#import-download-sample-btn')?.addEventListener('click', downloadImportTemplate);
+    warnBox.querySelector('#import-download-sample-btn')?.addEventListener('click', () => openImportTemplateModal());
     if (swapBox) { swapBox.innerHTML = ''; swapBox.classList.add('hidden'); }
     tableWrap.classList.add('hidden');
     tipBox.classList.add('hidden');
@@ -1893,6 +1922,92 @@ export function triggerCsvImport() {
   document.getElementById('inv-import-file')?.click();
 }
 
+function ensureImportTemplateModal() {
+  if (document.getElementById('modal-import-template')) return;
+  document.body.insertAdjacentHTML('beforeend', `
+    <div id="modal-import-template" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden p-4"
+      role="dialog" aria-modal="true" aria-labelledby="import-template-title">
+      <div class="modal-card w-full max-w-md">
+        <div class="modal-card__head">
+          <h3 id="import-template-title" class="modal-card__title"><i class="ph ph-file-csv w-4 h-4"></i> Choose Import Template</h3>
+          <button type="button" id="import-template-x" class="modal-card__x" aria-label="Close">
+            <i class="ph ph-x w-4 h-4"></i>
+          </button>
+        </div>
+        <form id="form-import-template" class="modal-card__body space-y-2.5">
+          <p class="foot-note">Select a CSV template to download and fill in Excel or Google Sheets.</p>
+          <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
+            <input type="radio" name="import-template-choice" value="simple" checked class="mt-1 shrink-0">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-xs font-semibold text-[var(--txt)]">1. Simple 3-Column Sheet</span>
+                <span class="tag tag--pos text-[11px]">Default</span>
+              </div>
+              <p class="foot-note font-mono">Device / Model · Retail Price · Stock Count</p>
+              <p class="foot-note">Fastest way to list items, retail prices, and stock counts.</p>
+            </div>
+          </label>
+          <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
+            <input type="radio" name="import-template-choice" value="full" class="mt-1 shrink-0">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-xs font-semibold text-[var(--txt)]">2. Full Store Template</span>
+                <span id="import-template-full-badge" class="tag text-[11px]"></span>
+              </div>
+              <p id="import-template-full-cols" class="foot-note font-mono break-words"></p>
+              <p class="foot-note">Includes Brand, Capital, Wholesale Price, Barcode, Supplier, and Shelf / Bin.</p>
+            </div>
+          </label>
+          <div class="modal-card__foot px-0 pb-0 pt-2">
+            <button type="button" id="import-template-cancel" class="btn-quiet">Cancel</button>
+            <button type="submit" id="import-template-download" class="btn-primary">
+              <i class="ph ph-download-simple w-3.5 h-3.5"></i> Download CSV
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>`);
+
+  const modal = document.getElementById('modal-import-template');
+  document.getElementById('import-template-x')?.addEventListener('click', () => closeModal('modal-import-template'));
+  document.getElementById('import-template-cancel')?.addEventListener('click', () => closeModal('modal-import-template'));
+  modal?.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      closeModal('modal-import-template');
+    }
+  });
+  document.getElementById('form-import-template')?.addEventListener('submit', e => {
+    e.preventDefault();
+    const choice = modal.querySelector('input[name="import-template-choice"]:checked')?.value || 'simple';
+    downloadImportTemplate(undefined, choice);
+    closeModal('modal-import-template');
+  });
+}
+
+export function openImportTemplateModal() {
+  ensureImportTemplateModal();
+  const modal = document.getElementById('modal-import-template');
+  const activeMode = (typeof S !== 'undefined' && S.shopSettings?.business_type) || 'phone';
+  const modeLabels = {
+    phone: 'Phone Repair',
+    pc: 'PC & Electronics',
+    grocery: 'Grocery',
+    retail: 'General Retail',
+    service: 'Service / Labor',
+    hybrid: 'Hybrid'
+  };
+  const badge = document.getElementById('import-template-full-badge');
+  if (badge) badge.textContent = modeLabels[activeMode] || 'Phone Repair';
+  const colsEl = document.getElementById('import-template-full-cols');
+  const fullHeaders = PROFILE_IMPORT_TEMPLATES[activeMode] || IMPORT_TEMPLATE_HEADERS;
+  if (colsEl) colsEl.textContent = fullHeaders.join(' · ');
+  const simpleRadio = modal?.querySelector('input[name="import-template-choice"][value="simple"]');
+  if (simpleRadio) simpleRadio.checked = true;
+  openModal('modal-import-template');
+  setTimeout(() => simpleRadio?.focus(), 60);
+}
+
 // Friendly plain-English headers with no dummy data rows.
 export const PROFILE_TEMPLATE_SLUGS = {
   phone: 'phone-repair',
@@ -1902,6 +2017,8 @@ export const PROFILE_TEMPLATE_SLUGS = {
   service: 'service-labor',
   hybrid: 'hybrid'
 };
+
+const SIMPLE_IMPORT_TEMPLATE_HEADERS = ['Device / Model', 'Retail Price', 'Stock Count'];
 
 const IMPORT_TEMPLATE_HEADERS = ['Brand', 'Device / Model', 'Part Type', 'Barcode', 'Capital',
   'Retail Price', 'Wholesale Price', 'Stock Count', 'Low Stock Alert', 'Supplier', 'Shelf / Bin'];
@@ -1920,14 +2037,16 @@ const PROFILE_IMPORT_TEMPLATES = {
     'Requires Serial No.', 'Barcode', 'Capital', 'Retail Price', 'Wholesale Price', 'Stock Count', 'Low Stock Alert', 'Supplier', 'Shelf / Bin']
 };
 
-export function downloadImportTemplate(profileOverride) {
-  const activeMode = profileOverride || (typeof S !== 'undefined' ? (S.shopSettings?.business_type || 'phone') : 'phone');
+export function downloadImportTemplate(profileOverride, variant = 'simple') {
+  const explicitMode = typeof profileOverride === 'string' && profileOverride ? profileOverride : '';
+  const activeMode = explicitMode || (typeof S !== 'undefined' ? (S.shopSettings?.business_type || 'phone') : 'phone');
   const slug = PROFILE_TEMPLATE_SLUGS[activeMode] || 'phone-repair';
-  const headers = PROFILE_IMPORT_TEMPLATES[activeMode] || IMPORT_TEMPLATE_HEADERS;
+  const useFull = variant === 'full';
+  const headers = useFull ? (PROFILE_IMPORT_TEMPLATES[activeMode] || IMPORT_TEMPLATE_HEADERS) : SIMPLE_IMPORT_TEMPLATE_HEADERS;
   const csv = [headers].map(row => row.join(',')).join('\r\n') + '\r\n';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
-  a.download = `${slug}-import-template.csv`;
+  a.download = useFull ? `${slug}-import-template.csv` : `${slug}-simple-import-template.csv`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -2225,10 +2344,10 @@ async function submitBulkEdit(e) {
       return;
     }
   } else if (action === 'delete') {
-    const visibleCount = getVisibleSelectedIds().length;
-    const ok = await confirmModal(
-      `${visibleCount} item(s) will be permanently deleted, including their stock ledgers. Items that appear in sold receipts are skipped; archive those instead.`,
-      { title: 'Delete selected items?', yes: 'Delete', danger: true });
+    const visibleIds = getVisibleSelectedIds();
+    const byId = new Map((S.inventoryRowsCache || []).map(i => [Number(i.id), i]));
+    const copy = buildDeleteConfirmOptions(visibleIds.map(id => byId.get(Number(id)) || { id }));
+    const ok = await confirmModal(copy.message, { title: copy.title, yes: copy.yes, danger: true });
     if (!ok) return;
   }
 
@@ -2256,8 +2375,7 @@ async function submitBulkEdit(e) {
     if (data.replayed) {
       showToast(t('bulk.replayed', 'Bulk edit was already applied (duplicate submit)'), 'success');
     } else if (action === 'delete') {
-      const skippedNote = data.skipped ? ` ${data.skipped} skipped (in sold receipts; archive instead).` : '';
-      showToast(`Deleted ${data.updated} item(s).${skippedNote}`, data.skipped ? 'warning' : 'success');
+      showToast(`Deleted ${data.updated} item(s).`, 'success');
     } else if (data.updated === 0 && action === 'recalculate_markup') {
       showToast(t('bulk.no_updated', 'No parts were updated (selected parts may have zero cost price)'), 'warning');
     } else {

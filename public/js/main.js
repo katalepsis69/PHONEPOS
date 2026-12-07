@@ -2,9 +2,9 @@ import { S } from './state.js';
 import { addTenderedAmount, applyThemeVisual, closeModal, closeTopModal, confirmModal, currentTopModalId, debounce, initConfirmModal, initInputModal, initLiveClock, openModal, searchCustomers, searchInventory, searchReturns, searchSales, showToast, toggleTheme } from './ui.js';
 import { applyRoleVisibility, checkLicenseStatus, clearQrImage, copyMachineId, disconnectCloud, dismissLicenseOverlay, doLogout, handleLicenseFileUpload, initLoginGateListeners, initSessionGate, loadAuditChain, loadAuditLog, loadPrinters, loadReceiptPreview, loadShopSettings, loginGateBack, openPinSetup, openSettingsModal, onSettingsQrPathInput, handleQrFileUpload, pairCloudWithCode, pasteLicenseKeyTo, probeServer, saveShopSettings, skipPinSetup, submitLicenseActivation, submitLoginPin, submitNewStaff, submitPinChange, submitPinSetup, submitPinVerification, submitSettingsLicenseActivation, closePinModal, renderStaffPanel, requireManagerPin, setElevation, deactivateStaffPrompt, resetStaffPinPrompt, switchSettingsTab, toggleCostPriceReveal, updateLicensePreview, applyBusinessPreset, switchActiveBusinessProfile, updateStoreMarkupPreview, syncCloudUi, openForgotPinPanel, closeForgotPinPanel, submitRecoveryPinReset, submitRecoveryPasswordChange } from './auth.js';
 import { autoPrintEnabled, calculateChange, calculateCreditBalance, clearDeviceSelection, setPosBrandFilter, clearRepairOrder, completeSale, copyRepairRef, customerComboboxInit, editCartQtyPrompt, fillExactAmount, focusImeiForScan, formatPhPhone, loadCustomerSuggestions, loadPosCatalog, newRepairRef, onCustomerNameInput, onDeviceSelected, onPartSearchKeydown, onRepairIntakeInput, printClaimStub, quickAddPart, refreshDraftChip, removeCartItem, renderCartSummary, resetPosFilters, resetRepairCounter, restoreCartRecovery, saveRepairDraft, setPartCategory, setInStockOnly, setPaymentMethod, setPriceTier, toggleRepairNote, renderPartsTable, initScanListeners, resumeRepairDraft, clearRefusedScans, openScanRefusals } from './views/pos.js';
-import { PROFILE_TEMPLATE_SLUGS, archiveInventoryItemPrompt, attachPartCombos, attachSkuWarning, bulkDeleteSelectedPrompt, clearInventorySelection, deleteInventoryItemPrompt, downloadImportTemplate, exportReorderCsv, importCsvFile, loadInventoryTable, matchReorderToSold, openAddPartModal, openAdjustStockModal, openBulkEditModal, openEditPartModal, openMovementHistory, printBulkSkuLabels, printEditModalLabel, receiveReorderPrompt, setAddItemTemplate, setupInventoryEnhancements, submitAddPart, submitAdjustStock, submitEditPart, triggerCsvImport } from './views/inventory.js';
+import { PROFILE_TEMPLATE_SLUGS, archiveInventoryItemPrompt, attachPartCombos, attachSkuWarning, bulkDeleteSelectedPrompt, clearInventorySelection, deleteInventoryItemPrompt, downloadImportTemplate, exportReorderCsv, importCsvFile, loadInventoryTable, matchReorderToSold, openAddPartModal, openAdjustStockModal, openBulkEditModal, openEditPartModal, openImportTemplateModal, openMovementHistory, printBulkSkuLabels, printEditModalLabel, receiveReorderPrompt, setAddItemTemplate, setupInventoryEnhancements, submitAddPart, submitAdjustStock, submitEditPart, triggerCsvImport } from './views/inventory.js';
 import { loadRepairs, wireRepairsView } from './views/repairs.js';
-import { copyUtangReminder, editCreditLimitPrompt, fillFullSettlement, loadCustomers, loadDashboardData, loadDayClose, loadExceptions, loadSalesHistory, loadWarrantyReturnsTable, openCustomerLedger, openWarrantyReturnModal, printActiveCustomerSoa, printDayZRead, printSettlementReceiptById, restoreBackup, shutdownServer, submitCreditSettlement, submitDayClose, submitWarrantyReturn, switchLedgerTab, toggleSettleRefInput, triggerBackup, viewSaleDetails, voidSalePrompt, checkForAppUpdates, applyAppUpdate, openUpdateModal, downloadBackup, updateReturnsBadge } from './views/backoffice.js';
+import { copyUtangReminder, editCreditLimitPrompt, fillFullSettlement, loadCustomers, loadDashboardData, loadDayClose, loadExceptions, loadSalesHistory, loadWarrantyReturnsTable, openCustomerLedger, openWarrantyReturnModal, printActiveCustomerSoa, printDayZRead, printSettlementReceiptById, restoreBackup, shutdownServer, submitCreditSettlement, submitDayClose, submitWarrantyReturn, switchLedgerTab, toggleSettleRefInput, triggerBackup, uninstallEverything, viewSaleDetails, voidSalePrompt, checkForAppUpdates, applyAppUpdate, openUpdateModal, downloadBackup, updateReturnsBadge } from './views/backoffice.js';
 import { openShiftPrompt, closeShiftPrompt } from './views/pos.js';
 import { printModalSlip, printTestReceipt, printZReport, reprintLastReceipt } from './receipts.js';
 import './api.js'; // side effect: session/auth-aware fetch wrapper
@@ -256,6 +256,7 @@ const ACTIONS = {
   'day-close-submit': () => submitDayClose(),
   'open-audit': () => { closeModal('modal-settings'); switchTab('audit'); }, // Settings → Data link lands on the tab
   'shutdown': () => shutdownServer(),
+  'uninstall-everything': () => uninstallEverything(),
   'logout': () => doLogout(),
   'server-retry': () => probeServer().then(ok => { if (ok) window.location.reload(); }),
   'check-license': () => checkLicenseStatus(true),
@@ -310,7 +311,7 @@ const ACTIONS = {
   'reorder-match-sold': () => matchReorderToSold(),
   'receive-reorder': () => receiveReorderPrompt(),
   'import-csv': () => triggerCsvImport(),
-  'import-template': () => downloadImportTemplate(),
+  'import-template': () => openImportTemplateModal(),
   'bulk-clear': () => clearInventorySelection(),
   'bulk-edit': () => openBulkEditModal(),
   'bulk-delete': () => bulkDeleteSelectedPrompt(),

@@ -938,6 +938,16 @@ function createServer(opts = {}) {
               return sendJson(res, 400, { error: `${key} must be a non-negative number` });
             }
           }
+          // business_type picks the active stock lane, so a value outside the
+          // six profiles would hide every tagged item from the catalog until it
+          // is corrected. Whitelist it like the other enumerated settings.
+          if (Object.prototype.hasOwnProperty.call(body, 'business_type')) {
+            const mode = String(body.business_type ?? '').trim().toLowerCase();
+            if (mode && !['hybrid', 'phone', 'pc', 'grocery', 'retail', 'service'].includes(mode)) {
+              return sendJson(res, 400, { error: 'business_type must be hybrid, phone, pc, grocery, retail or service' });
+            }
+            body.business_type = mode || 'hybrid';
+          }
           if (Object.prototype.hasOwnProperty.call(body, 'receipt_paper_width')) {
             const w = String(body.receipt_paper_width ?? '').trim();
             if (w && w !== '58mm' && w !== '80mm') {
@@ -1794,6 +1804,127 @@ function createServer(opts = {}) {
           return;
         }
 
+        if (pathname === '/api/system/uninstall' && method === 'POST') {
+          if (!session || session.type === 'staff' || !elevated) return elevationDenied();
+          const body = await parseBody(req);
+          if (body?.confirm !== true) {
+            return sendJson(res, 400, { error: 'Uninstall confirmation is required' });
+          }
+          const rawPin = typeof body?.pin === 'string'
+            ? body.pin
+            : (typeof body?.password === 'string' ? body.password : '');
+          if (!rawPin) {
+            return sendJson(res, 400, { error: 'Manager password / PIN is required' });
+          }
+          let ok = false;
+          try {
+            ok = verifyManagerPin(db, rawPin, 'counter');
+          } catch (err) {
+            return sendJson(res, err.statusCode || 400, { error: err.message });
+          }
+          if (!ok) {
+            audit(db, session, elevated, 'security', 'uninstall_failed', { note: 'incorrect manager PIN' });
+            return sendJson(res, 403, { error: 'Incorrect manager password / PIN.' });
+          }
+          const isPackaged = options.allowUnpackagedUninstall === true
+            || !path.basename(process.execPath).toLowerCase().endsWith('node.exe');
+          if (!isPackaged) {
+            return sendJson(res, 200, {
+              success: false,
+              runningInDev: true,
+              message: 'Running in development mode (node.exe). Only installed or packaged builds can uninstall TechParts POS.'
+            });
+          }
+          audit(db, session, true, 'system', 'uninstall', { service_mode: isServiceMode });
+          const scriptText = buildUninstallScript({
+            pid: process.pid,
+            execPath: process.execPath,
+            baseDir: getBaseDir(),
+            dbDir: path.dirname(dbPath),
+            backupDir,
+            logFile: logFilePath(),
+            crashFile: crashFilePath(),
+            serviceMode: isServiceMode
+          });
+          if (typeof options.onUninstallTest === 'function') {
+            return sendJson(res, 200, { success: true, script: scriptText, ...options.onUninstallTest(scriptText) });
+          }
+          const scriptPath = path.join(os.tmpdir(), `techparts-uninstall-${process.pid}.cmd`);
+          fs.writeFileSync(scriptPath, scriptText, 'utf8');
+          sendJson(res, 200, { success: true, message: 'Uninstalling TechParts POS and removing all data...' });
+          if (autoExitWatchdog) clearInterval(autoExitWatchdog);
+          if (process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test') return;
+          setTimeout(() => {
+            try { db.close(); } catch (_) {}
+            releaseInstanceLock();
+            try {
+              const { spawn } = require('node:child_process');
+              spawn('cmd.exe', ['/d', '/c', scriptPath], {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true
+              }).unref();
+            } catch (_) {}
+            try { server.close(() => process.exit(0)); } catch (_) {}
+            setTimeout(() => process.exit(0), 400);
+          }, 150);
+          return;
+        }
+
+        if (pathname === '/api/system/reset-everything' && method === 'POST') {
+          if (!session || session.type === 'staff' || !elevated) return elevationDenied();
+          const body = await parseBody(req);
+          if (body?.confirm !== true) {
+            return sendJson(res, 400, { error: 'Reset confirmation is required' });
+          }
+          const rawPin = typeof body?.pin === 'string'
+            ? body.pin
+            : (typeof body?.password === 'string' ? body.password : '');
+          if (!rawPin) {
+            return sendJson(res, 400, { error: 'Manager password / PIN is required' });
+          }
+          let ok = false;
+          try {
+            ok = verifyManagerPin(db, rawPin, 'counter');
+          } catch (err) {
+            return sendJson(res, err.statusCode || 400, { error: err.message });
+          }
+          if (!ok) {
+            audit(db, session, elevated, 'security', 'reset_everything_failed', { note: 'incorrect manager PIN' });
+            return sendJson(res, 403, { error: 'Incorrect manager password / PIN.' });
+          }
+
+          // Preserve license and trial clock state across a factory data reset.
+          const preservedKeys = ['license_key', 'first_run_ts', 'last_seen_ts', 'trial_compromised', 'trial_seal', 'trial_seal_secret'];
+          const preserved = [];
+          for (const k of preservedKeys) {
+            const row = db.prepare('SELECT value FROM shop_settings WHERE key = ?').get(k);
+            if (row && row.value != null && row.value !== '') preserved.push([k, row.value]);
+          }
+
+          db.close();
+          for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+            try { fs.rmSync(target, { force: true }); } catch (_) {}
+          }
+          let clearedBackups = 0;
+          if (fs.existsSync(backupDir)) {
+            for (const f of fs.readdirSync(backupDir)) {
+              if (/^(shop-|shop_backup_)[A-Za-z0-9._-]*\.db/.test(f)) {
+                try { fs.rmSync(path.join(backupDir, f), { force: true }); clearedBackups++; } catch (_) {}
+              }
+            }
+          }
+          db = initDb(dbPath);
+          const putSetting = db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)');
+          for (const [k, v] of preserved) putSetting.run(k, v);
+          audit(db, session, true, 'system', 'reset_everything', { backups_cleared: clearedBackups });
+          return sendJson(res, 200, {
+            success: true,
+            backups_cleared: clearedBackups,
+            message: 'All shop data, settings, staff, and backups have been reset.'
+          });
+        }
+
         // GITHUB RELEASES UPDATER
         if (pathname === '/api/system/update/check' && method === 'GET') {
           if (updateCheckBudgetExceeded(req)) {
@@ -2608,6 +2739,57 @@ if (require.main === module || (process.argv[1] && process.argv[1].endsWith('.ex
   }
 }
 
+function buildUninstallScript({
+  pid = process.pid,
+  execPath = process.execPath,
+  baseDir = getBaseDir(),
+  dbDir = path.dirname(RUNTIME_DB_PATH),
+  backupDir = RUNTIME_BACKUP_DIR,
+  logFile = logFilePath(),
+  crashFile = crashFilePath(),
+  localAppDir = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'TechPartsPOS'),
+  serviceMode = serviceModeFromEnv(),
+  hasInnoUnins = null
+} = {}) {
+  const win = p => String(p || '').replace(/\//g, '\\');
+  const appDir = path.dirname(execPath);
+  const inProgramFiles = isProgramFilesPath(execPath) || Boolean(serviceMode);
+  const uninsExe = path.join(appDir, 'unins000.exe');
+  const runInno = hasInnoUnins !== null ? Boolean(hasInnoUnins) : (inProgramFiles && fs.existsSync(uninsExe));
+  const lines = [
+    '@echo off',
+    'ping 127.0.0.1 -n 2 >nul',
+    `taskkill /F /PID ${Number(pid) || 0} >nul 2>&1`,
+    'schtasks /End /TN "TechPartsPOS-Server" >nul 2>&1',
+    'schtasks /Delete /TN "TechPartsPOS-Server" /F >nul 2>&1'
+  ];
+  if (runInno) {
+    lines.push(`"${win(uninsExe)}" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES`);
+  }
+  if (inProgramFiles) {
+    lines.push(
+      `attrib -h -s "${win(baseDir)}" >nul 2>&1`,
+      `if exist "${win(baseDir)}" rmdir /s /q "${win(baseDir)}" >nul 2>&1`,
+      'for /d %%U in ("C:\\Users\\*") do if exist "%%U\\AppData\\Local\\TechPartsPOS" rmdir /s /q "%%U\\AppData\\Local\\TechPartsPOS" >nul 2>&1'
+    );
+    if (path.basename(appDir).toLowerCase() === 'techpartspos') {
+      lines.push(`if exist "${win(appDir)}" rmdir /s /q "${win(appDir)}" >nul 2>&1`);
+    }
+  } else {
+    for (const dir of new Set([dbDir, backupDir, path.join(baseDir, 'updates'), path.join(baseDir, 'runtime')])) {
+      if (dir && dir !== appDir) lines.push(`if exist "${win(dir)}" rmdir /s /q "${win(dir)}" >nul 2>&1`);
+    }
+    for (const file of new Set([logFile, crashFile, `${logFile}.1`, execPath])) {
+      if (file) lines.push(`if exist "${win(file)}" del /f /q "${win(file)}" >nul 2>&1`);
+    }
+  }
+  if (localAppDir) {
+    lines.push(`if exist "${win(localAppDir)}" rmdir /s /q "${win(localAppDir)}" >nul 2>&1`);
+  }
+  lines.push('(goto) 2>nul & del "%~f0"');
+  return lines.join('\r\n') + '\r\n';
+}
+
 module.exports = {
   createServer,
   startServer,
@@ -2624,5 +2806,6 @@ module.exports = {
   browserProfileDir,
   runtimeStatePath,
   runInstalledLauncher,
-  isInstanceLockLive
+  isInstanceLockLive,
+  buildUninstallScript
 };

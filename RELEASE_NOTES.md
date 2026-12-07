@@ -1,17 +1,15 @@
-﻿# What is New in TechParts POS (v1.5)
+﻿# What is New in TechParts POS (v1.6)
 
 Here is a simple summary of all the new features and improvements in this release, written for shop owners and cashiers.
 
 ### Highlights in this update:
-- Cloud Sync: Updated interface text for "Export reorder sheet as CSV with blank Stock Count", "Export CSV" (cloud-deploy/public/app.js, cloud-deploy/public/index.html, cloud-deploy/server.js, cloud/public/app.js and 3 more)
-- Counter UI: Updated interface text for "Switch active shop profile", "Set order quantities to replace all units sold in this window", "Receive the ordered quantities above into inventory stock" (public/index.html, public/js/i18n.js, public/js/main.js, public/js/search.js and 2 more)
-- Security & Licensing: Updated interface text for "application/json" (public/js/auth.js)
-- Inventory & Import: Updated interface text for "items", "application/json", "Low-stock alert threshold" (public/js/importer.js, public/js/views/inventory.js, src/inventory.js)
-- Thermal Printing: Updated defaultShopSubtitle (public/js/receipts.js, src/printer.js)
-- Repair Counter (POS): Updated lookupBarcode, renderBrandChips, renderCategoryOptions (public/js/views/pos.js)
-- Reports & Analytics: Updated getStandingStats, getProductPerformance, getDeadStock (src/analytics.js)
-- Server & Database: Updated initDb, seedInitialParts, createServer (src/db.js, src/seed.js, src/server.js)
-- Quality & Tests: Updated test coverage for openImportPreview displays Low Stock Alert and swaps Brand/Model when clicked; inventory table renders an explicit Low Stock Alert column (tests/analytics-parity.test.js, tests/audit-regressions.test.js, tests/frontend-regressions.test.js, tests/perf-optimizations.test.js and 7 more)
+- Documentation: Updated interface text for "..." (docs/API_REFERENCE.md, docs/audit-2026-11-27.md)
+- Counter UI: Updated interface text for "inv.download_template", "Hybrid (All Active)", "PC & Electronics" (public/index.html, public/js/i18n.js, public/js/main.js, public/js/views/backoffice.js)
+- Security & Licensing: Updated markupPct, updateShopBrandUi, updateStoreMarkupPreview (public/js/auth.js)
+- Inventory & Import: Updated interface text for "Delete permanently", "Choose & Download Template", "Close" (public/js/views/inventory.js, src/inventory.js)
+- Reports & Analytics: Updated getExpectedCash (src/analytics.js)
+- Server & Database: Updated voidSale, /api/system/uninstall, /api/system/reset-everything (src/sales.js, src/server.js)
+- Quality & Tests: Updated test coverage for downloadImportTemplate defaults to 3-column simple CSV and offers full template as 2nd choice; POST /api/system/uninstall enforces manager-only role and password verification; buildUninstallScript handles installed service mode and portable mode safely (tests/profile-lanes.test.js, tests/remediation-final.test.js, tests/server.test.js, tests/template-chooser.test.js and 1 more)
 
 ---
 
@@ -110,6 +108,6 @@ Cashiers can ring up sales and handle repair jobs rapidly using keyboard shortcu
   3. When the new version appears, click **Update Now**. The system safely updates itself and restarts with all your shop data preserved.
 
 * **If this is a fresh installation:**
-  1. Download `TechPartsPOS-Setup-1.5.exe` below.
+  1. Download `TechPartsPOS-Setup-1.6.exe` below.
   2. Run the installer to install TechParts POS as a protected background service.
   3. Launch TechParts POS from the Start Menu or Desktop shortcut.

@@ -491,6 +491,12 @@ Read and applied by the Settings → Updates panel (and by a silent boot check).
 Both routes stay reachable while the trial is expired so a locked workstation
 can still be updated.
 
+### `POST /api/system/uninstall`
+Manager-only (`session.type !== 'staff'`), manager-elevated, and requires the manager PIN in the request body (`{ "pin": "...", "confirm": true }`). On packaged/installed builds, stops and removes the `TechPartsPOS-Server` scheduled task, runs the Windows uninstaller when present, and removes all shop data, backups, and logs.
+
+### `POST /api/system/reset-everything`
+Manager-only (`session.type !== 'staff'`), manager-elevated, and requires the manager PIN in the request body (`{ "pin": "...", "confirm": true }`). Wipes all shop data, staff, settings, and local backups, resetting the database to a clean factory state while preserving license/trial state.
+
 ### `GET /api/system/update/check`
 Session-exempt. Asks GitHub for the latest release of `katalepsis69/PHONEPOS` and
 returns `{ hasUpdate, currentVersion, latestVersion, notes, downloadUrl, zipUrl,
@@ -538,7 +544,7 @@ separate read-only report token.
 | GET | `/api/inventory/:id/movements` | session | Stock movement ledger for one part |
 | POST | `/api/inventory/:id/(archive\|unarchive)` | elevated | Archive or restore a part |
 | PUT | `/api/inventory/:id` | elevated | Update a part (409 on a duplicate SKU) |
-| DELETE | `/api/inventory/:id` | elevated | Delete a part that has never been sold |
+| DELETE | `/api/inventory/:id` | elevated | Delete an inventory item (unlinks `sale_items.inventory_id` so receipt history stays intact) |
 | GET | `/api/sales` | session | List/search sales with paging |
 | POST | `/api/sales` | session | Create a sale (transactional; idempotent by `op_id`) |
 | GET | `/api/sales/:id` | session | One sale with items |
@@ -593,6 +599,8 @@ separate read-only report token.
 | POST | `/api/auth/recover-pin` | exempt (15m lockout) | Reset the manager PIN with the recovery password |
 | POST | `/api/system/heartbeat` | exempt | Kiosk heartbeat that feeds the auto-exit watchdog |
 | POST | `/api/system/shutdown` | elevated +PIN | Clean shutdown |
+| POST | `/api/system/uninstall` | manager + elevated + PIN | Uninstall app, service, database, backups, and logs (packaged builds) |
+| POST | `/api/system/reset-everything` | manager + elevated + PIN | Wipe shop data, settings, staff, and backups to factory state |
 | GET | `/api/system/update/check` | exempt (budgeted 10/min per client) | GitHub release check |
 | GET | `/api/system/update/progress` | exempt (budgeted 300/min per client) | Read-only update state machine snapshot. Unauthenticated by decision: a LAN observer can learn when the shop updates and to what version, but cannot perturb the update; the budget bounds the polling |
 | POST | `/api/system/update/apply` | elevated +PIN | Download, verify and stage an update |

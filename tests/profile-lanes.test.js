@@ -83,18 +83,20 @@ dbTest('CSV import stamps new rows with the active lane and keeps matched tags',
   assert.strictEqual(moved.profile, 'retail');
 });
 
-dbTest('bulk delete removes unsold parts and skips sold ones with a count', (db) => {
+dbTest('bulk delete removes both sold and unsold parts while keeping sales receipts intact', (db) => {
   const sold = createInventoryItem(db, part());
   const unsold = createInventoryItem(db, part({ model_name: 'iPhone 12' }));
   const unsold2 = createInventoryItem(db, part({ model_name: 'iPhone 13' }));
-  createSale(db, { items: [{ inventory_id: sold.id, quantity: 1, unit_price: 200 }], amount_paid: 200 });
+  const sale = createSale(db, { items: [{ inventory_id: sold.id, quantity: 1, unit_price: 200 }], amount_paid: 200 });
   const res = bulkEditInventory(db, { ids: [sold.id, unsold.id, unsold2.id], action: 'delete' });
-  assert.strictEqual(res.updated, 2);
-  assert.strictEqual(res.skipped, 1);
-  assert.ok(getInventoryItem(db, sold.id), 'sold part stays referable');
+  assert.strictEqual(res.updated, 3);
+  assert.strictEqual(res.skipped, 0);
+  assert.strictEqual(getInventoryItem(db, sold.id), null);
   assert.strictEqual(getInventoryItem(db, unsold.id), null);
   assert.strictEqual(getInventoryItem(db, unsold2.id), null);
-  assert.throws(() => deleteInventoryItem(db, sold.id), /sold line/);
+  const line = db.prepare('SELECT inventory_id, item_name, total_price FROM sale_items WHERE sale_id = ?').get(sale.id);
+  assert.strictEqual(line.inventory_id, null);
+  assert.strictEqual(line.total_price, 200);
 });
 
 dbTest('bulk update_fields moves selected items into one lane', (db) => {
@@ -446,6 +448,14 @@ dbTest('topbar quick profile switcher and zero-scroll inventory table CSS exist'
 
   assert.match(html, /class="topbar-profile" data-manager-only/);
   assert.match(html, /id="topbar-profile-switcher"/);
+  for (const mode of ['hybrid', 'pc', 'phone', 'grocery', 'retail', 'service']) {
+    assert.ok(html.includes(`data-i18n="profile.option_${mode}"`), `the ${mode} option is translatable in both profile selects`);
+  }
+  assert.ok(!auth.includes('const profileLabels'), 'the hardcoded rail subtitle map stays deleted so applyLanguage owns it');
+  assert.ok(auth.includes("S.shopSettings?.pin_change_required"), 'the factory-PIN refusal opens PIN setup from client state');
+  assert.ok(!auth.includes('factory_pin_required'), 'the dead server code reference stays gone');
+  assert.ok(auth.includes("t('profile.switched'") && auth.includes("t('profile.switch_failed'"), 'the switch toasts are translated');
+  assert.ok(auth.includes("t('settings.markup_example'"), 'the markup preview sentence is translated');
   assert.match(auth, /export async function switchActiveBusinessProfile/);
   assert.ok(auth.includes('m.loadDashboardData?.()'), 'dashboard reload uses loadDashboardData');
   assert.ok(invSource.includes('function getVisibleSelectedIds()'), 'bulk operations use visible-profile selection helper');

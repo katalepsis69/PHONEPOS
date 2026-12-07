@@ -13,7 +13,8 @@ function decorateItem(row) {
 
 function listInventory(db, { search = '', brand = '', part_type = '', lowStockOnly = false, include_archived = false, profile = '', limit, offset } = {}) {
   const everStockedSql = '(EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.inventory_id = inventory.id) OR EXISTS (SELECT 1 FROM sale_items si WHERE si.inventory_id = inventory.id))';
-  let query = `SELECT inventory.*, ${everStockedSql} AS ever_stocked FROM inventory WHERE 1=1`;
+  const soldCountSql = '(SELECT COUNT(DISTINCT si.sale_id) FROM sale_items si WHERE si.inventory_id = inventory.id)';
+  let query = `SELECT inventory.*, ${everStockedSql} AS ever_stocked, ${soldCountSql} AS sold_count FROM inventory WHERE 1=1`;
   const params = [];
 
   if (!include_archived) {
@@ -476,9 +477,10 @@ function importInventory(db, rows, ctx = {}, meta = {}) {
       const r = normalizeRow(raw);
       const sku = str(r.sku_barcode) || null;
       const rawName = str(r.item_name || r.name);
-      const brand = str(r.brand) || (rawName ? 'General' : '');
       const model = str(r.model_name) || rawName;
-      const part_type = str(r.part_type || r.category) || (rawName ? 'General' : '');
+      const fallbackName = rawName || model;
+      const brand = str(r.brand) || (fallbackName ? 'General' : '');
+      const part_type = str(r.part_type || r.category) || (fallbackName ? 'General' : '');
       let match = sku ? bySku.get(sku) : null;
       if (!match && brand && model && part_type) match = byTriple.get(brand, model, model, part_type, part_type);
       const hasFracFlag = r.allow_fractional != null && str(r.allow_fractional) !== '';
@@ -569,20 +571,28 @@ function importInventory(db, rows, ctx = {}, meta = {}) {
 
 function deleteInventoryItem(db, id, ctx = {}) {
   const existing = getInventoryItem(db, id);
-  // sale_items.inventory_id has no ON DELETE rule, so the DELETE would throw
-  // a raw FK error and isInternalError would surface it as a generic 500.
-  // A sold part must stay referable anyway; archive is the intended path.
-  const soldLines = db.prepare('SELECT COUNT(*) AS c FROM sale_items WHERE inventory_id = ?').get(id).c;
-  if (soldLines > 0) {
-    const e = new Error(`Cannot delete: ${existing ? partLabel(existing) : 'this part'} appears in ${soldLines} sold line(s). Archive it instead so sales history stays accurate.`);
-    e.statusCode = 409;
-    throw e;
-  }
+  if (!existing) return false;
   return txn(db, () => {
+    // Keep receipt snapshots intact while clearing the FK so any item can be deleted.
+    const affectedSaleItems = db.prepare('SELECT id FROM sale_items WHERE inventory_id = ?').all(id);
+    if (affectedSaleItems.length > 0) {
+      db.prepare('UPDATE sale_items SET inventory_id = NULL WHERE inventory_id = ?').run(id);
+      for (const row of affectedSaleItems) enqueueRow(db, 'sale_items', row.id);
+    }
+    const affectedReturns = db.prepare('SELECT id FROM warranty_returns WHERE replacement_inventory_id = ?').all(id);
+    if (affectedReturns.length > 0) {
+      db.prepare('UPDATE warranty_returns SET replacement_inventory_id = NULL WHERE replacement_inventory_id = ?').run(id);
+      for (const row of affectedReturns) enqueueRow(db, 'warranty_returns', row.id);
+    }
     const deleted = db.prepare('DELETE FROM inventory WHERE id = ?').run(id).changes > 0;
     if (deleted) {
       enqueueDelete(db, 'inventory', id);
-      audit(db, ctx.actor, ctx.elevated, 'inventory', 'delete', existing ? { id, part: partLabel(existing), stock: existing.stock_quantity } : { id });
+      audit(db, ctx.actor, ctx.elevated, 'inventory', 'delete', {
+        id,
+        part: partLabel(existing),
+        stock: existing.stock_quantity,
+        unlinked_sale_lines: affectedSaleItems.length
+      });
     }
     return deleted;
   });
@@ -689,12 +699,8 @@ function bulkEditInventory(db, { ids, action, params = {} }, ctx = {}, meta = {}
         if (res) updated++;
       }
     } else if (action === 'delete') {
-      // Sold parts stay referable (same rule as single delete): skip and
-      // report them instead of aborting the whole batch over one receipt.
-      const soldLines = db.prepare('SELECT COUNT(*) AS c FROM sale_items WHERE inventory_id = ?');
       for (const id of cleanIds) {
         if (!getItem.get(id)) continue;
-        if (soldLines.get(id).c > 0) { skipped++; continue; }
         if (deleteInventoryItem(db, id, ctx)) updated++;
       }
     }
