@@ -338,6 +338,11 @@ test('receipt templates ship with a paper preview wired to the print builder', (
   assert.doesNotMatch(auth, /join\('\\n'\)/);
   assert.match(styles, /\.receipt-preview \.rp-l \{ display: block; \}/);
   assert.match(styles, /\.receipt-preview \.rp-c \{ text-align: center; \}/);
+  assert.match(html, /class="receipt-stage"[\s\S]*?id="settings-receipt-preview"/);
+  assert.match(auth, /pre\.dataset\.paper = paperKey/);
+  for (const w of ['58mm', '76mm', '80mm', 'a5', 'a4']) {
+    assert.match(styles, new RegExp(`\\.receipt-preview\\[data-paper='${w}'\\]`));
+  }
 });
 
 test('feedback dialog composes a pre-filled report with no backend', () => {
@@ -346,7 +351,7 @@ test('feedback dialog composes a pre-filled report with no backend', () => {
   assert.match(main, /mailto:\$\{FEEDBACK_EMAIL\}/);
   assert.match(main, /mail\.google\.com\/mail\/\?view=cm/);
   assert.match(main, /compose\.mail\.yahoo\.com/);
-  assert.match(main, /navigator\.clipboard\.writeText/);
+  assert.match(main, /copyTextSafe\(/);
   const html = source('public/index.html');
   assert.match(html, /id="modal-feedback"/);
   assert.match(html, /data-action="open-feedback"/);
@@ -452,7 +457,7 @@ test('openImportPreview displays Low Stock Alert and swaps Brand/Model when clic
     ...Array.from({ length: 22 }, (_, i) => [`Part ${i}`, 'Apple', 'LCD', '5', ''])
   ];
   const ctx = vm.createContext({
-    S: { shopSettings: { default_retail_markup_pct: 50, default_wholesale_markup_pct: 20 } },
+    S: { shopSettings: {} },
     t: (_k, fb) => fb,
     escHtml: s => String(s),
     matchHeaders,
@@ -561,4 +566,67 @@ test('business profile chain: loader defaults, save payload, and server whitelis
   // takes effect without a reload.
   assert.match(auth, /S\.shopSettings = savedData;/);
   assert.match(auth, /applyBusinessModeUi\(\);/);
+});
+
+test('import preview has no stale tipBox references left behind', () => {
+  const inv = source('public/js/views/inventory.js');
+  assert.doesNotMatch(inv, /\btipBox\b/, 'inventory.js must not reference removed tipBox element');
+});
+
+test('first-time setup prompts store profile selection after saving setup', () => {
+  const auth = source('public/js/auth.js');
+  assert.match(auth, /export function promptFirstRunStoreProfile\(\)/);
+  assert.match(auth, /id="modal-setup-profile"/);
+  for (const mode of ['phone', 'pc', 'grocery', 'retail', 'service', 'hybrid']) {
+    assert.match(auth, new RegExp(`\\['${mode}'`), `promptFirstRunStoreProfile must offer ${mode}`);
+  }
+  const setupStart = auth.indexOf('export async function submitPinSetup()');
+  const setupEnd = auth.slice(setupStart, auth.indexOf('} finally {', setupStart));
+  const promptIdx = setupEnd.indexOf('await promptFirstRunStoreProfile()');
+  const doneIdx = setupEnd.indexOf("new CustomEvent('tp:pin-setup-done')");
+  assert.ok(promptIdx !== -1 && doneIdx !== -1 && promptIdx < doneIdx, 'submitPinSetup must prompt store profile before firing tp:pin-setup-done');
+});
+
+test('confirm/input and import-template modals stack above feature modals in CSS and HTML', () => {
+  const html = source('public/index.html');
+  const css = source('public/styles.css');
+  const inv = source('public/js/views/inventory.js');
+  assert.match(html, /id="modal-confirm"[^>]*z-\[94\]/);
+  assert.match(html, /id="modal-input"[^>]*z-\[94\]/);
+  assert.match(inv, /id="modal-import-template"[^>]*z-\[93\]/);
+  assert.match(css, /#modal-uninstall-reset,\s*#modal-import-preview\s*\{\s*z-index:\s*92;\s*\}/);
+  assert.match(css, /#modal-import-template\s*\{\s*z-index:\s*93;\s*\}/);
+  assert.match(css, /#modal-confirm,\s*#modal-input\s*\{\s*z-index:\s*94;\s*\}/);
+});
+
+test('import preview preserves Close button state after import succeeds (#78)', () => {
+  const inv = source('public/js/views/inventory.js');
+  const start = inv.indexOf('const updateMissingAndPreview = () => {');
+  const block = inv.slice(start, inv.indexOf('if (mapperGrid)', start));
+  const matches = block.match(/if \(!importState\.applied\)/g) || [];
+  assert.equal(matches.length, 2, 'updateMissingAndPreview must guard okBtn mutations in both ready and unready branches');
+});
+
+test('frontend perf & regression hardening: 409 reload, shared catalog fetch, incremental sales paging, and safe catch', () => {
+  const inv = source('public/js/views/inventory.js');
+  const pos = source('public/js/views/pos.js');
+  const bo = source('public/js/views/backoffice.js');
+  const auth = source('public/js/auth.js');
+
+  const conflictBlock = inv.slice(inv.indexOf('if (res.status === 409)'), inv.indexOf('if (res.status === 409)') + 350);
+  assert.match(conflictBlock, /await loadInventoryTable\(\)/, '409 stale stock conflict reloads inventory before reopening modal');
+
+  assert.match(inv, /S\._invPendingFetch/, 'inventory table shares unfiltered in-flight /api/inventory promise');
+  assert.match(pos, /S\._invPendingFetch/, 'POS catalog reuses shared unfiltered in-flight /api/inventory promise');
+
+  const loadSalesBlock = bo.slice(bo.indexOf('export async function loadSalesHistory('), bo.indexOf('function renderSalesRow('));
+  assert.match(loadSalesBlock, /insertAdjacentHTML\('beforeend', page\.map\(renderSalesRow\)\.join\(''\)\)/, 'Load older sales appends only the new page');
+
+  const exCatch = bo.slice(bo.indexOf('export async function loadExceptions('), bo.indexOf('const PERIOD_DAYS ='));
+  assert.match(exCatch, /const panel = \$id\('exceptions-panel'\);\s*if \(panel\) panel\.textContent/, 'exceptions catch guards missing element');
+
+  const brandBlock = auth.slice(auth.indexOf('function updateShopBrandUi'), auth.indexOf('function updateStorePresetSummary'));
+  assert.doesNotMatch(brandBlock, /syncCloudUi\(/, 'updateShopBrandUi omits duplicate syncCloudUi fetch');
+  const dashBlock = bo.slice(bo.indexOf('export async function loadDashboardData('), bo.indexOf('const res = await fetch(\'/api/dashboard?\''));
+  assert.doesNotMatch(dashBlock, /syncCloudUi\(/, 'loadDashboardData omits redundant 20s syncCloudUi poll');
 });

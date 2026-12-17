@@ -2,7 +2,6 @@
 const { txn, audit } = require('./audit');
 const { enqueueRow, enqueueDelete } = require('./sync');
 const { money } = require('./money');
-const { getDefaultRetailMarkup, getDefaultWholesaleMarkup } = require('./settings');
 
 function decorateItem(row) {
   if (!row) return row;
@@ -464,14 +463,13 @@ function buildInventoryExport(db) {
 // quantity a second time.
 function importInventory(db, rows, ctx = {}, meta = {}) {
   if (!Array.isArray(rows) || rows.length === 0) throw new Error('No rows to import');
-  const defaultRet = meta.retail_markup != null && meta.retail_markup !== '' ? Number(meta.retail_markup) : getDefaultRetailMarkup(db);
-  const defaultWho = meta.wholesale_markup != null && meta.wholesale_markup !== '' ? Number(meta.wholesale_markup) : getDefaultWholesaleMarkup(db);
   const bySku = db.prepare('SELECT * FROM inventory WHERE sku_barcode = ? COLLATE NOCASE');
   const byTriple = db.prepare(`SELECT * FROM inventory WHERE brand = ? COLLATE NOCASE AND (model_name = ? COLLATE NOCASE OR item_name = ? COLLATE NOCASE) AND (part_type = ? COLLATE NOCASE OR category = ? COLLATE NOCASE) ORDER BY id LIMIT 1`);
   const errors = [];
   const steps = [];
   const applied = [];
-  const seenNewSkus = new Set();
+  const claimedSkus = new Map();
+  const projectedStock = new Map();
   rows.forEach((raw, idx) => {
     try {
       const r = normalizeRow(raw);
@@ -494,25 +492,37 @@ function importInventory(db, rows, ctx = {}, meta = {}) {
       const qty = allowFrac ? roundQty(rawQty) : rawQty;
       if (match) {
         // Pre-validate the floor adjustStock enforces (audit 2026-11-14-b,
-        // finding 1): a reduction past the part's stock is a row error now
-        // instead of a transaction abort that refuses the whole file.
-        if (qty < 0 && Number(match.stock_quantity) + qty < 0) {
-          throw new Error(`Insufficient stock: cannot reduce ${partLabel(match)} by ${Math.abs(qty)} (current: ${match.stock_quantity})`);
+        // finding 1) against cumulative in-batch stock changes for the same
+        // item so multi-row deductions stay per-row errors instead of aborting.
+        const currentProj = projectedStock.has(match.id) ? projectedStock.get(match.id) : Number(match.stock_quantity);
+        const nextProj = allowFrac ? roundQty(currentProj + qty) : currentProj + qty;
+        if (qty < 0 && nextProj < 0) {
+          throw new Error(`Insufficient stock: cannot reduce ${partLabel(match)} by ${Math.abs(qty)} (current: ${currentProj})`);
         }
         const fields = {};
         for (const k of ['cost_price', 'price_retail', 'price_technician', 'min_stock_alert']) if (str(r[k]) !== '') fields[k] = Number(r[k]);
         for (const k of ['sku_barcode', 'supplier', 'location', 'item_name', 'category', 'uom', 'profile']) if (str(r[k]) !== '') fields[k] = str(r[k]);
         for (const k of ['allow_fractional', 'track_serial']) if (r[k] != null && str(r[k]) !== '') fields[k] = parseBoolFlag(r[k]);
-        if (meta.auto_price && fields.cost_price != null && fields.cost_price > 0) {
-          const costChanged = match.cost_price == null || Number(match.cost_price) !== fields.cost_price;
-          if (fields.price_retail == null && (costChanged || !match.price_retail)) {
-            fields.price_retail = money(fields.cost_price * (1 + defaultRet / 100));
-          }
-          if (fields.price_technician == null && (costChanged || !match.price_technician)) {
-            fields.price_technician = money(fields.cost_price * (1 + defaultWho / 100));
+        const hasFields = Object.keys(fields).length > 0;
+        if (hasFields) {
+          validateInventory({
+            ...match,
+            price_wholesale: fields.price_technician !== undefined ? fields.price_technician : match.price_wholesale,
+            ...fields
+          });
+          if (fields.sku_barcode) {
+            const skuKey = fields.sku_barcode.toLowerCase();
+            const owner = bySku.get(fields.sku_barcode);
+            if (owner && owner.id !== match.id) {
+              throw new Error(`SKU barcode "${fields.sku_barcode}" is already assigned to another part`);
+            }
+            if (claimedSkus.has(skuKey) && claimedSkus.get(skuKey) !== match.id) {
+              throw new Error(`Duplicate SKU in this file: ${fields.sku_barcode} (an earlier row already uses it)`);
+            }
+            claimedSkus.set(skuKey, match.id);
           }
         }
-        const hasFields = Object.keys(fields).length > 0;
+        projectedStock.set(match.id, nextProj);
         steps.push(() => {
           if (hasFields) updateInventoryItem(db, match.id, fields, { reason: 'receive', note: 'CSV import' }, ctx);
           if (qty !== 0) adjustStock(db, match.id, qty, { reason: 'receive', note: 'CSV import' }, ctx);
@@ -525,23 +535,14 @@ function importInventory(db, rows, ctx = {}, meta = {}) {
         // and rolls back the whole file with a generic 500. Name the row instead.
         if (sku) {
           const skuKey = sku.toLowerCase();
-          if (seenNewSkus.has(skuKey)) throw new Error(`Duplicate SKU in this file: ${sku} (an earlier row already creates it)`);
-          seenNewSkus.add(skuKey);
+          if (claimedSkus.has(skuKey)) throw new Error(`Duplicate SKU in this file: ${sku} (an earlier row already creates it)`);
+          claimedSkus.set(skuKey, `new:${idx}`);
         }
         const rowData = {
           ...r,
           allow_fractional: allowFrac ? 1 : 0,
           track_serial: r.track_serial != null && str(r.track_serial) !== '' ? parseBoolFlag(r.track_serial) : (r.track_serial ?? 0)
         };
-        const costVal = Number(rowData.cost_price ?? 0);
-        if (meta.auto_price && costVal > 0) {
-          if (rowData.price_retail == null || str(rowData.price_retail) === '' || Number(rowData.price_retail) === 0) {
-            rowData.price_retail = money(costVal * (1 + defaultRet / 100));
-          }
-          if (rowData.price_technician == null || str(rowData.price_technician) === '' || Number(rowData.price_technician) === 0) {
-            rowData.price_technician = money(costVal * (1 + defaultWho / 100));
-          }
-        }
         // The sheet may carry no separate item-name column: hand the existing
         // General fallbacks in validateInventory the model name to fall back
         // from, so a name + quantity sheet imports without brand/type columns.
@@ -553,6 +554,7 @@ function importInventory(db, rows, ctx = {}, meta = {}) {
       }
     } catch (err) { errors.push(`Row ${idx + 1}: ${err.message}`); }
   });
+  if (meta.atomic && errors.length > 0) throw new Error(errors[0]);
   // Nothing applied at all: report without burning the op_id, so a corrected
   // file can still land.
   if (steps.length === 0) return { created: 0, updated: 0, errors, applied: [] };
@@ -584,8 +586,10 @@ function deleteInventoryItem(db, id, ctx = {}) {
       db.prepare('UPDATE warranty_returns SET replacement_inventory_id = NULL WHERE replacement_inventory_id = ?').run(id);
       for (const row of affectedReturns) enqueueRow(db, 'warranty_returns', row.id);
     }
+    const affectedMovements = db.prepare('SELECT id FROM stock_movements WHERE inventory_id = ?').all(id);
     const deleted = db.prepare('DELETE FROM inventory WHERE id = ?').run(id).changes > 0;
     if (deleted) {
+      for (const row of affectedMovements) enqueueDelete(db, 'stock_movements', row.id);
       enqueueDelete(db, 'inventory', id);
       audit(db, ctx.actor, ctx.elevated, 'inventory', 'delete', {
         id,
@@ -600,7 +604,7 @@ function deleteInventoryItem(db, id, ctx = {}) {
 
 function bulkEditInventory(db, { ids, action, params = {} }, ctx = {}, meta = {}) {
   if (!Array.isArray(ids) || ids.length === 0) throw new Error('No items selected for bulk edit');
-  if (!['adjust_price', 'recalculate_markup', 'update_fields', 'archive', 'unarchive', 'delete'].includes(action)) {
+  if (!['adjust_price', 'update_fields', 'archive', 'unarchive', 'delete'].includes(action)) {
     throw new Error(`Unknown bulk edit action "${action}"`);
   }
   const cleanIds = [...new Set(ids.map(Number).filter(n => Number.isInteger(n) && n > 0))];
@@ -612,7 +616,6 @@ function bulkEditInventory(db, { ids, action, params = {} }, ctx = {}, meta = {}
     const opId = opIdOf(meta.op_id);
     if (opId && opReplayed(db, opId)) return { ok: true, updated: 0, replayed: true };
     let updated = 0;
-    let skipped = 0;
     const getItem = db.prepare('SELECT * FROM inventory WHERE id = ?');
 
     if (action === 'adjust_price') {
@@ -644,26 +647,6 @@ function bulkEditInventory(db, { ids, action, params = {} }, ctx = {}, meta = {}
           updates.price_technician = Math.max(0, next);
         }
         updateInventoryItem(db, id, updates, { reason: 'adjust', note: 'Bulk price adjust' }, ctx);
-        updated++;
-      }
-    } else if (action === 'recalculate_markup') {
-      const retailMarkup = params.retail_markup != null && params.retail_markup !== '' && Number.isFinite(Number(params.retail_markup)) && Number(params.retail_markup) >= 0
-        ? Number(params.retail_markup)
-        : getDefaultRetailMarkup(db);
-      const wholesaleMarkup = params.wholesale_markup != null && params.wholesale_markup !== '' && Number.isFinite(Number(params.wholesale_markup)) && Number(params.wholesale_markup) >= 0
-        ? Number(params.wholesale_markup)
-        : getDefaultWholesaleMarkup(db);
-
-      for (const id of cleanIds) {
-        const item = getItem.get(id);
-        if (!item) continue;
-        const cost = Number(item.cost_price) || 0;
-        if (cost <= 0) continue;
-        const updates = {
-          price_retail: money(cost * (1 + retailMarkup / 100)),
-          price_technician: money(cost * (1 + wholesaleMarkup / 100))
-        };
-        updateInventoryItem(db, id, updates, { reason: 'adjust', note: 'Bulk markup recalculate' }, ctx);
         updated++;
       }
     } else if (action === 'update_fields') {
@@ -707,7 +690,7 @@ function bulkEditInventory(db, { ids, action, params = {} }, ctx = {}, meta = {}
 
     audit(db, ctx.actor, ctx.elevated, 'inventory', 'bulk_edit', { count: updated, action, params });
     if (opId) opRecord(db, opId);
-    return action === 'delete' ? { ok: true, updated, skipped } : { ok: true, updated };
+    return action === 'delete' ? { ok: true, updated, skipped: 0 } : { ok: true, updated };
   });
 }
 
@@ -774,7 +757,16 @@ function receiveInventory(db, items, ctx = {}) {
     // op_log record for its op_id; the pre-check just short-circuits the rest
     // of the line (the cost reprice included).
     const meta = { reason: 'receive', note: 'Supplier receive' };
-    if (typeof line.op_id === 'string' && line.op_id.length <= 64) meta.op_id = `${line.op_id}:${item.id}`;
+    const cleanOpId = typeof line?.op_id === 'string' ? line.op_id.trim() : '';
+    if (cleanOpId) {
+      const scopedOp = `${cleanOpId}:${item.id}`;
+      if (scopedOp.length > 64) {
+        const e = new Error('op_id too long');
+        e.statusCode = 400;
+        throw e;
+      }
+      meta.op_id = scopedOp;
+    }
     if (meta.op_id && opReplayed(db, meta.op_id)) {
       return { id: item.id, name: partLabel(item), received: qty, unit_cost: cost ?? item.cost_price, replayed: true };
     }

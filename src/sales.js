@@ -243,15 +243,22 @@ function voidSale(db, saleId, reason, ctx = {}) {
     if (sale.payment_method === 'credit' && sale.credit_balance < originalDebt - 0.001) throw new Error('Cannot void: sale has been settled');
     const items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId);
     let restored = 0;
+    const roundQty = q => Math.round(Number(q) * 1000) / 1000;
+    const restoreStmt = db.prepare(`
+      UPDATE inventory
+      SET stock_quantity = CASE WHEN COALESCE(allow_fractional, 0) = 1 THEN ROUND(stock_quantity + ?, 3) ELSE stock_quantity + ? END,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `);
     for (const si of items) {
       if (!si.inventory_id) continue;
       const returned = db.prepare('SELECT COALESCE(SUM(quantity),0) AS s FROM warranty_returns WHERE sale_item_id = ?').get(si.id).s;
-      const restoreQty = si.quantity - returned;
+      const restoreQty = roundQty(si.quantity - returned);
       if (restoreQty <= 0) continue;
-      db.prepare('UPDATE inventory SET stock_quantity = stock_quantity + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(restoreQty, si.inventory_id);
+      restoreStmt.run(restoreQty, restoreQty, si.inventory_id);
       enqueueRow(db, 'inventory', si.inventory_id);
       enqueueRow(db, 'stock_movements', Number(db.prepare('INSERT INTO stock_movements (inventory_id, delta, reason, note, ref, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(si.inventory_id, restoreQty, 'void', r, sale.sale_code, new Date().toISOString()).lastInsertRowid));
-      restored += restoreQty;
+      restored = roundQty(restored + restoreQty);
     }
     // ponytail: a replacement RMA drew a fresh unit via adjustStock (-qty on
     // replacement_inventory_id) while the original unit was DOA. Restore the
@@ -263,12 +270,13 @@ function voidSale(db, saleId, reason, ctx = {}) {
       GROUP BY replacement_inventory_id
     `).all(saleId);
     for (const rep of replacements) {
-      if (!(rep.qty > 0)) continue;
+      const repQty = roundQty(rep.qty);
+      if (!(repQty > 0)) continue;
       if (!db.prepare('SELECT 1 FROM inventory WHERE id = ?').get(rep.replacement_inventory_id)) continue;
-      db.prepare('UPDATE inventory SET stock_quantity = stock_quantity + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(rep.qty, rep.replacement_inventory_id);
+      restoreStmt.run(repQty, repQty, rep.replacement_inventory_id);
       enqueueRow(db, 'inventory', rep.replacement_inventory_id);
-      enqueueRow(db, 'stock_movements', Number(db.prepare('INSERT INTO stock_movements (inventory_id, delta, reason, note, ref, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(rep.replacement_inventory_id, rep.qty, 'void', r, sale.sale_code, new Date().toISOString()).lastInsertRowid));
-      restored += rep.qty;
+      enqueueRow(db, 'stock_movements', Number(db.prepare('INSERT INTO stock_movements (inventory_id, delta, reason, note, ref, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(rep.replacement_inventory_id, repQty, 'void', r, sale.sale_code, new Date().toISOString()).lastInsertRowid));
+      restored = roundQty(restored + repQty);
     }
     // A void after the period covering the sale was signed pays out of today's
     // drawer; the signed number is never rewritten. The payout is owed only

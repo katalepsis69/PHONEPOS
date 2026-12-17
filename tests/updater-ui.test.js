@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const ROOT = path.join(__dirname, '..');
 const styles = fs.readFileSync(path.join(ROOT, 'public/styles.css'), 'utf8');
@@ -92,24 +93,151 @@ test('software update modal ergonomics: popup dialog on available update with ac
   assert.match(backofficeJs, /btn-modal-apply-update/);
 });
 
-test('automatic update detection: topbar chip only on silent checks, full prompt on manual, background timer', () => {
+test('automatic update detection: runs only after sign-in, pops once per session, stacks below gates', () => {
   const mainJs = fs.readFileSync(path.join(ROOT, 'public/js/main.js'), 'utf8');
+  const authJs = fs.readFileSync(path.join(ROOT, 'public/js/auth.js'), 'utf8');
 
-  // Background timer checks every 30m and on network reconnect
-  assert.match(mainJs, /setInterval\(\(\)\s*=>\s*\{[\s\S]*?checkForAppUpdates\(true\);\s*\}, 30 \* 60 \* 1000\);/);
-  assert.match(mainJs, /window\.addEventListener\('online',\s*\(\)\s*=>\s*checkForAppUpdates\(true\)\);/);
+  // Boot update check runs inside DOMContentLoaded AFTER initSessionGate(), never at top-level before login
+  const domStart = mainJs.indexOf("document.addEventListener('DOMContentLoaded'");
+  const domEnd = mainJs.indexOf('function initMobileNav');
+  const bootBody = mainJs.slice(domStart, domEnd);
+  const gateIdx = bootBody.indexOf('await initSessionGate();');
+  const updateCallIdx = bootBody.indexOf('checkForAppUpdates(true);');
+  assert.ok(gateIdx > -1 && updateCallIdx > gateIdx, 'boot update check must run after initSessionGate()');
 
-  // Status chip is revealed automatically when update is ready without requiring manual !silent
+  const tail = mainJs.slice(domEnd);
+  assert.ok(!/^\s*checkForAppUpdates\(/m.test(tail), 'no unguarded top-level checkForAppUpdates() call on script load');
+
+  // Background timer and reconnect check only when signed in and outside blocking gates
+  assert.match(mainJs, /setInterval\(\(\)\s*=>\s*\{\s*if \(navigator\.onLine && S\.sessionToken && !hasBlockingGate\(\)\) checkForAppUpdates\(true\);\s*\}, 30 \* 60 \* 1000\);/);
+  assert.match(mainJs, /window\.addEventListener\('online',\s*\(\)\s*=>\s*\{\s*if \(S\.sessionToken && !hasBlockingGate\(\)\) checkForAppUpdates\(true\);\s*\}\);/);
+  assert.match(mainJs, /window\.addEventListener\('tp:pin-setup-done',\s*\(\)\s*=>\s*checkForAppUpdates\(true\)\);/);
+
+  // Logout / session reset clears prompted-version flags for next sign-in
+  assert.match(authJs, /k\.startsWith\('tp_update_prompted_'\)/);
+
+  // Modal z-index sits below login-gate (85) so it can never render on top of sign-in
+  assert.match(indexHtml, /id="modal-update"[^>]*z-\[80\]/);
+  assert.match(indexHtml, /id="modal-update-title"/);
+  assert.match(styles, /#modal-update\s*\{\s*z-index:\s*80;\s*\}/);
+
+  // Status chip is revealed automatically when update is ready
   assert.match(backofficeJs, /if \(chip\) \{\s*if \(chipIcon\) chipIcon\.className/);
 
-  // Modal and toast fire on manual checks only: a popup over the counter on
-  // every boot interrupted the shift for a notification. The toast previously
-  // fired on every 30-minute poll, all day, while an update sat unapplied.
-  assert.match(backofficeJs, /if \(!silent\) \{\s*openModal\('modal-update'\);\s*showToast\(/);
-
-  // No session-scoped prompt key and no dead banner reveal: both deleted
-  assert.ok(!backofficeJs.includes('tp_update_prompted_'), 'the session prompt key must stay deleted');
+  // Dead banner dismissal state must stay deleted
   assert.ok(!backofficeJs.includes('_bannerDismissed'), 'the banner dismissal state must stay deleted');
+});
+
+test('checkForAppUpdates behavior: silent while signed out or gated, prompts once after sign-in, always on manual check', async () => {
+  const start = backofficeJs.indexOf('export async function checkForAppUpdates(');
+  const end = backofficeJs.indexOf('export async function applyAppUpdate(');
+  assert.ok(start > -1 && end > start, 'checkForAppUpdates slice bounds');
+  const fnSource = backofficeJs.slice(start, end).replace(/export /g, '');
+
+  const makeEl = (initialHidden = true) => {
+    const classes = new Set(initialHidden ? ['hidden'] : []);
+    return {
+      textContent: '',
+      href: '',
+      className: '',
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        contains: c => classes.has(c),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c)))
+      },
+      querySelector: () => ({ className: '' }),
+      addEventListener: () => {}
+    };
+  };
+
+  const els = {
+    'update-status-msg': makeEl(false),
+    'btn-apply-update': makeEl(true),
+    'update-release-link': makeEl(true),
+    'update-current-version': makeEl(false),
+    'update-status-chip': makeEl(true),
+    'update-chip-text': makeEl(false),
+    'modal-update-version': makeEl(false),
+    'modal-update-current': makeEl(false),
+    'modal-update-notes-link': makeEl(false),
+    'btn-modal-apply-update': makeEl(false),
+  };
+
+  const storage = new Map();
+  let fetchCount = 0;
+  const openedModals = [];
+  const toasts = [];
+  let gating = true;
+  const S = { sessionToken: null, modalStack: [] };
+
+  const ctx = vm.createContext({
+    S,
+    _lastUpdateCheck: null,
+    _updateCheckInFlight: false,
+    _updateApplyInFlight: false,
+    setCheckLoading: () => {},
+    hasBlockingGate: () => gating,
+    openModal: id => openedModals.push(id),
+    closeModal: () => {},
+    applyAppUpdate: () => {},
+    showToast: (msg, type) => toasts.push(`${type}:${msg}`),
+    t: (k, fb) => fb || k,
+    document: { getElementById: id => els[id] || null },
+    sessionStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: k => storage.delete(k)
+    },
+    fetch: async () => {
+      fetchCount++;
+      return {
+        json: async () => ({
+          hasUpdate: true,
+          currentVersion: '1.6',
+          latestVersion: '1.7',
+          htmlUrl: 'https://github.com/katalepsis69/PHONEPOS/releases/tag/v1.7'
+        })
+      };
+    }
+  });
+  vm.runInContext(fnSource, ctx);
+  const runCheck = silent => vm.runInContext(`checkForAppUpdates(${Boolean(silent)})`, ctx);
+
+  // 1. Signed out on login screen: silent check must do nothing
+  await runCheck(true);
+  assert.equal(fetchCount, 0);
+  assert.deepEqual(openedModals, []);
+  assert.equal(els['update-status-chip'].classList.contains('hidden'), true);
+
+  // 2. Token present but blocking gate (e.g. pin setup / license) still open: silent check stays quiet
+  S.sessionToken = 'tok-1';
+  gating = true;
+  await runCheck(true);
+  assert.equal(fetchCount, 0);
+  assert.deepEqual(openedModals, []);
+
+  // 3. Signed in and past gates: check reveals chip, updates Settings, and pops modal ONCE
+  gating = false;
+  await runCheck(true);
+  assert.equal(fetchCount, 1);
+  assert.deepEqual(openedModals, ['modal-update']);
+  assert.equal(toasts.length, 1);
+  assert.equal(els['update-status-chip'].classList.contains('hidden'), false);
+  assert.equal(els['btn-apply-update'].classList.contains('hidden'), false);
+  assert.equal(storage.get('tp_update_prompted_1.7'), '1');
+
+  // 4. Subsequent silent poll in same session does NOT pop modal or toast again
+  await runCheck(true);
+  assert.equal(fetchCount, 2);
+  assert.deepEqual(openedModals, ['modal-update']);
+  assert.equal(toasts.length, 1);
+
+  // 5. Manual check from Settings (silent=false) ALWAYS opens the update modal
+  await runCheck(false);
+  assert.equal(fetchCount, 3);
+  assert.deepEqual(openedModals, ['modal-update', 'modal-update']);
+  assert.equal(toasts.length, 2);
 });
 
 test('update check strings are translated: t() with keys in both en and tl tables', () => {

@@ -110,15 +110,45 @@ function brandHeaderHtml(isThermal = false, trimmed = false) {
 // too big / too small" report. Pinning the page to the roll at render time
 // removes that scaling: Chromium prints a smaller CSS page at true size
 // (never enlarges it) and only shrinks pages that overshoot the paper.
-function paperWidthMm() {
-  return S.shopSettings.receipt_paper_width === '58mm' ? 58 : 80;
+function resolveEffectivePaperWidth(widthOverride = null) {
+  const raw = widthOverride || S.shopSettings.receipt_paper_width || '80mm';
+  if (raw !== 'auto') return raw;
+  if (S.detectedPrinter?.suggestedWidth) return S.detectedPrinter.suggestedWidth;
+  const pname = String(S.shopSettings?.printer_name || '');
+  if (!pname) return '80mm';
+  if (/pdf|xps|onenote|fax|\b(hp|canon|brother|laserjet|deskjet|officejet|pixma|ecotank)\b/i.test(pname)) return 'a4';
+  if (/\b58\b|58mm|pos-?58|xp-?58/i.test(pname)) return '58mm';
+  if (/\b76\b|76mm|tm-u/i.test(pname)) return '76mm';
+  return '80mm';
+}
+
+function paperClassFor(widthOverride = null) {
+  const width = resolveEffectivePaperWidth(widthOverride);
+  if (width === '58mm') return 'thermal-58mm';
+  if (width === '76mm') return 'thermal-76mm';
+  if (width === 'a5') return 'paper-a5';
+  if (width === 'a4') return 'paper-a4';
+  return 'thermal-80mm';
+}
+
+function paperWidthMm(widthOverride = null) {
+  const width = resolveEffectivePaperWidth(widthOverride);
+  if (width === '58mm') return 58;
+  if (width === '76mm') return 76;
+  if (width === 'a5') return 148;
+  if (width === 'a4') return 210;
+  return 80;
 }
 
 // The head cannot ink the whole roll: 384 dots at 203dpi on a 58mm roll, 576 on
 // 80mm. Read the window off the .thermal-* rules so the pinned page, the height
 // probe and the printed box can never disagree about where the right edge is.
-function printableWidthMm() {
-  const sel = paperWidthMm() === 58 ? '.thermal-58mm' : '.thermal-80mm';
+function printableWidthMm(widthOverride = null) {
+  const width = resolveEffectivePaperWidth(widthOverride);
+  if (width === 'a5') return 128;
+  if (width === 'a4') return 186;
+  const mm = paperWidthMm(widthOverride);
+  const sel = width === '58mm' ? '.thermal-58mm' : (width === '76mm' ? '.thermal-76mm' : '.thermal-80mm');
   for (const sheet of document.styleSheets) {
     let rules;
     try { rules = sheet.cssRules; } catch { continue; }
@@ -128,17 +158,20 @@ function printableWidthMm() {
       if (Number.isFinite(n)) return /px$/.test(spec) ? (n * 25.4) / 96 : n;
     }
   }
-  return paperWidthMm() - 10;
+  return mm - 10;
 }
 
-function applyPrintPageSize() {
+function applyPrintPageSize(widthOverride = null) {
   let tag = document.getElementById('print-page-size');
   if (!tag) {
     tag = document.createElement('style');
     tag.id = 'print-page-size';
     document.head.appendChild(tag); // after the styles.css link, so it wins
   }
-  const printableMm = printableWidthMm();
+  const width = widthOverride || S.shopSettings.receipt_paper_width;
+  if (width === 'a4') { tag.textContent = '@page { size: A4 portrait; margin: 12mm; }'; return; }
+  if (width === 'a5') { tag.textContent = '@page { size: A5 portrait; margin: 10mm; }'; return; }
+  const printableMm = printableWidthMm(widthOverride);
   const contentPx = measurePrintHeightPx(printableMm);
   if (!contentPx) { tag.textContent = ''; return; } // keep the generic fallback
   // Page width is the ROLL, matching the driver's own paper form, while the
@@ -149,7 +182,7 @@ function applyPrintPageSize() {
   // in the mm→pt print pipeline can never spill a blank second page), capped
   // at ≈297mm: anything taller paginates like before instead of shrinking.
   const pagePx = Math.min(contentPx + 6, Math.round((297 * 96) / 25.4));
-  tag.textContent = `@page { size: ${paperWidthMm()}mm ${pagePx}px; margin: 0mm; }`;
+  tag.textContent = `@page { size: ${paperWidthMm(widthOverride)}mm ${pagePx}px; margin: 0mm; }`;
 }
 
 // The #printable-receipt rule inside styles.css's @media print block — the
@@ -269,7 +302,7 @@ export function renderReceipt(sale) {
 
   const dateStr = formatDateTime(sale.created_at || new Date().toISOString());
   const expiryDate = calculateWarrantyExpiry(sale.created_at, S.shopSettings.warranty_days);
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   // Template + item rows come from Settings; unknown values read standard/auto,
   // the same fallback src/printer.js applies on paper.
   const template = ['standard', 'compact', 'boxed', 'airy', 'grid'].includes(S.shopSettings.receipt_template) ? S.shopSettings.receipt_template : 'standard';
@@ -398,7 +431,11 @@ export function renderReceipt(sale) {
     // not fit name + qty + price for long part names, so there each item prints
     // as a bold name line over a "qty x unit … total" line.
     const is58 = paperWidthMm() === 58;
-    const hrStyle = template === 'boxed' ? 'border-top: 3px double #000;' : 'border-top: 1px dashed #000;';
+    const ruleHtml = template === 'airy'
+      ? '<div style="height: 6px;"></div>'
+      : template === 'boxed'
+        ? '<div class="rcp-rule-double"></div>'
+        : '<div style="border-top: 1px dashed #000; margin: 4px 0;"></div>';
     let itemsPrintHtml;
     if (template === 'grid') {
       itemsPrintHtml = `
@@ -467,7 +504,7 @@ export function renderReceipt(sale) {
     printable.innerHTML = `
       <div style="text-align: center; margin-bottom: 4px;">
         ${brandHeaderHtml(true, trimmed)}
-        <div style="margin: 4px 0; ${hrStyle}"></div>
+        ${ruleHtml}
         <div style="font-size: 13px; font-weight: bold;">OFFICIAL RECEIPT</div>
         <div style="font-size: 12px;">Invoice #: ${escHtml(sale.sale_code)}</div>
         <div style="font-size: 12px;">${dateLine}</div>
@@ -477,14 +514,14 @@ export function renderReceipt(sale) {
         <div>Customer: <strong>${escHtml(sale.customer_name)}</strong></div>
         ${sale.customer_phone ? `<div>Phone: ${escHtml(sale.customer_phone)}</div>` : ''}
         ${deviceText ? `<div>Unit: ${escHtml(deviceText)}</div>` : ''}
-        <div>Payment: ${escHtml(sale.payment_method.toUpperCase())} ${sale.payment_reference ? `(Ref: ${escHtml(sale.payment_reference)})` : ''}</div>
+        <div>Payment: ${escHtml(String(sale.payment_method || '').toUpperCase())} ${sale.payment_reference ? `(Ref: ${escHtml(sale.payment_reference)})` : ''}</div>
       </div>
 
-      <div style="${hrStyle} margin: 4px 0;"></div>
+      ${ruleHtml}
 
       ${itemsPrintHtml}
 
-      <div style="${hrStyle} margin: 4px 0;"></div>
+      ${ruleHtml}
 
       <div style="font-size: 13px; line-height: 1.4;">
         <div style="display: flex; justify-content: space-between;"><span>Subtotal:</span><span>${printMoney(sale.subtotal)}</span></div>
@@ -500,7 +537,7 @@ export function renderReceipt(sale) {
         ${sale.change_amount > 0 ? `<div style="display: flex; justify-content: space-between; font-weight: bold;"><span>CHANGE:</span><span>${printMoney(sale.change_amount)}</span></div>` : ''}
         ${sale.credit_balance > 0 ? `<div style="display: flex; justify-content: space-between; font-weight: bold;"><span>BALANCE (UTANG):</span><span>${printMoney(sale.credit_balance)}</span></div>` : ''}
         ${sale.returns && sale.returns.length > 0 ? `
-          <div style="border-top: 1px dashed #000; margin-top: 4px; padding-top: 2px; color: #b91c1c;">
+          <div style="${template === 'airy' ? 'margin-top: 6px; padding-top: 2px;' : 'border-top: 1px dashed #000; margin-top: 4px; padding-top: 2px;'} color: #b91c1c;">
             <div style="display: flex; justify-content: space-between; font-weight: bold;">
               <span>RETURNS / REFUNDS (${sale.returns.length}):</span>
               ${Number(sale.refunded_amount) > 0 ? `<span>-P${Number(sale.refunded_amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>` : ''}
@@ -521,7 +558,8 @@ export function renderReceipt(sale) {
           <div style="margin-top: 16px; border-top: 1px solid #000; padding-top: 2px;">Customer Signature</div>
         </div>` : ''}
 
-      <div style="${hrStyle} margin-top: 8px; padding-top: 4px; font-size: 11px; text-align: center;">
+      <div style="margin-top: 8px; padding-top: 4px; font-size: 11px; text-align: center;">
+        ${ruleHtml}
         ${withPolicy ? `
           <div style="font-weight: bold;">WARRANTY (${warrantyDays(S.shopSettings.warranty_days)} DAYS):</div>
           <div>${escHtml(S.shopSettings.warranty_policy_text)}</div>` : ''}
@@ -557,7 +595,7 @@ export function renderSettlementReceipt(payment, customer) {
   }
 
   const dateStr = formatDateTime(payment.created_at || new Date().toISOString());
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   const customerName = customer?.customer_name || payment.customer_name || 'Customer';
   const customerPhone = customer?.customer_phone || '';
   const remainingBal = customer?.total_credit_balance ?? 0;
@@ -610,7 +648,7 @@ export function renderSettlementReceipt(payment, customer) {
       <div style="margin-bottom: 4px; font-size: 12px;">
         <div>Customer: <strong>${escHtml(customerName)}</strong></div>
         ${customerPhone ? `<div>Phone: ${escHtml(customerPhone)}</div>` : ''}
-        <div>Payment: ${escHtml(payment.payment_method.toUpperCase())} ${payment.payment_reference ? `(Ref: ${escHtml(payment.payment_reference)})` : ''}</div>
+        <div>Payment: ${escHtml(String(payment.payment_method || '').toUpperCase())} ${payment.payment_reference ? `(Ref: ${escHtml(payment.payment_reference)})` : ''}</div>
         ${payment.notes ? `<div>Notes: ${escHtml(payment.notes)}</div>` : ''}
       </div>
 
@@ -665,6 +703,12 @@ export function shopIdentityIsPlaceholder() {
 // so the money guard moved the wrong figure onto browser paper instead of
 // stopping.
 export async function printSlip(payload) {
+  const shopCfg = (typeof S !== 'undefined' && S?.shopSettings) ? S.shopSettings : {};
+  const mode = payload.print_mode || shopCfg.print_mode || 'auto';
+  const width = payload.paper_width || shopCfg.receipt_paper_width || '80mm';
+  if (mode === 'browser' || (mode === 'auto' && (width === 'a4' || width === 'a5'))) {
+    return false;
+  }
   let data;
   try {
     const res = await fetch('/api/print', {
@@ -706,6 +750,7 @@ export async function printSlip(payload) {
     showToast(data.error || 'The receipt was refused: this slip carries an amount that is not a number, so no paper is safe for it.', 'error');
     return 'refused';
   }
+  if (data.driver_mode) return false;
   showToast(data.error || 'The printer refused the job, using browser print', 'warning');
   return false;
 }
@@ -802,43 +847,82 @@ export async function reprintLastReceipt() {
 // sale first. Prints regardless of the placeholder-identity guard — a test
 // slip with placeholder text is the point of a test.
 export async function printTestReceipt() {
+  if (modalPrintInFlight) return;
   const printable = document.getElementById('printable-receipt');
   if (!printable) return;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const widthSelect = document.getElementById('settings-paper-width');
+  const rawWidth = widthSelect?.value || S.shopSettings.receipt_paper_width || '80mm';
+  const paperWidth = ['auto', '58mm', '76mm', '80mm', 'a5', 'a4'].includes(rawWidth) ? rawWidth : '80mm';
+  const resolvedWidth = resolveEffectivePaperWidth(paperWidth);
+  const printMode = document.getElementById('settings-print-mode')?.value || S.shopSettings.print_mode || 'auto';
+  const printerEl = document.getElementById('settings-printer');
+  const printerOverride = (printerEl && !printerEl.disabled && printerEl.value) ? printerEl.value : '';
+  const paperClass = paperClassFor(resolvedWidth);
   printable.className = `${paperClass} hidden`;
-  // Every line below is a ruler: the first and last columns are marked and the
-  // digit row counts up, so a clipped right edge or a line that wraps one
-  // column early is visible without a tape measure.
-  const cols = Math.floor(printableWidthMm() / 1.5);
-  const ruler = Array.from({ length: cols }, (_, i) => (i + 1) % 10).join('');
-  const edges = `<${'-'.repeat(Math.max(cols - 2, 1))}>`;
-  printable.innerHTML = `
-    <div style="text-align: center;">
-      ${brandHeaderHtml(true)}
+  const isSheet = resolvedWidth === 'a4' || resolvedWidth === 'a5';
+  if (isSheet) {
+    printable.innerHTML = `
+      <div style="text-align: center; margin-bottom: 10px;">
+        ${brandHeaderHtml(true)}
+        <div class="rcp-rule"></div>
+        <div style="font-weight: bold; font-size: 14px;">PRINTER TEST SHEET (${escHtml(resolvedWidth.toUpperCase())})</div>
+        <div>${escHtml(formatDateTime(new Date().toISOString()))}</div>
+      </div>
       <div class="rcp-rule"></div>
-      <div style="font-weight: bold;">TEST RECEIPT</div>
-      <div>${escHtml(formatDateTime(new Date().toISOString()))}</div>
-      <div>${escHtml(`Roll ${paperWidthMm()}mm / Print ${printableWidthMm()}mm / ${cols} cols`)}</div>
-    </div>
-    <div class="rcp-rule"></div>
-    <div>${escHtml(edges)}</div>
-    <div>${ruler}</div>
-    <div>ABCDEFGHIJKLMNOPQRSTUVWXYZ</div>
-    <div>0123456789</div>
-    <div style="display: flex; justify-content: space-between;"><span>Sample row:</span><span>P1,234.56</span></div>
-    <div>${ruler}</div>
-    <div>${escHtml(edges)}</div>
-    <div class="rcp-rule"></div>
-    <div style="text-align: center;">
-      <div>If both ruler lines are unbroken and every line ends at the same</div>
-      <div>edge, the feed and the roll setting both match.</div>
-      <div style="margin-top: 2mm;">*** Test only, not a receipt ***</div>
-    </div>`;
-  applyPrintPageSize();
-  // The printable copy above still drives the browser fallback and the on-screen
-  // text, so it stays even now the queue gets ESC/POS bytes. If the server could
-  // not print, window.print() has the same slip ready.
-  if (!(await printSlip({ kind: 'test' }))) window.print();
+      <div style="display: flex; justify-content: space-between; padding: 6px 0;"><span>Sample item (2x Tempered Glass)</span><span>P300.00</span></div>
+      <div style="display: flex; justify-content: space-between; padding: 6px 0; font-weight: bold;"><span>Sample Total</span><span>P1,234.56</span></div>
+      <div class="rcp-rule"></div>
+      <div style="text-align: center; margin-top: 12px;">*** Test only, not a receipt ***</div>`;
+  } else {
+    // Every line below is a ruler: the first and last columns are marked and the
+    // digit row counts up, so a clipped right edge or a line that wraps one
+    // column early is visible without a tape measure.
+    const printableMm = printableWidthMm(resolvedWidth);
+    const cols = Math.floor(printableMm / 1.5);
+    const ruler = Array.from({ length: cols }, (_, i) => (i + 1) % 10).join('');
+    const edges = `<${'-'.repeat(Math.max(cols - 2, 1))}>`;
+    printable.innerHTML = `
+      <div style="text-align: center;">
+        ${brandHeaderHtml(true)}
+        <div class="rcp-rule"></div>
+        <div style="font-weight: bold;">TEST RECEIPT</div>
+        <div>${escHtml(formatDateTime(new Date().toISOString()))}</div>
+        <div>${escHtml(`Roll ${paperWidthMm(resolvedWidth)}mm / Print ${printableMm}mm / ${cols} cols`)}</div>
+      </div>
+      <div class="rcp-rule"></div>
+      <div>${escHtml(edges)}</div>
+      <div>${ruler}</div>
+      <div>ABCDEFGHIJKLMNOPQRSTUVWXYZ</div>
+      <div>0123456789</div>
+      <div style="display: flex; justify-content: space-between;"><span>Sample row:</span><span>P1,234.56</span></div>
+      <div>${ruler}</div>
+      <div>${escHtml(edges)}</div>
+      <div class="rcp-rule"></div>
+      <div style="text-align: center;">
+        <div>If both ruler lines are unbroken and every line ends at the same</div>
+        <div>edge, the feed and the roll setting both match.</div>
+        <div style="margin-top: 2mm;">*** Test only, not a receipt ***</div>
+      </div>`;
+  }
+  applyPrintPageSize(resolvedWidth);
+  const btn = document.querySelector('[data-action="print-test"]');
+  const origHtml = btn ? btn.innerHTML : '';
+  modalPrintInFlight = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'Printing...'; }
+  try {
+    const payload = {
+      kind: 'test',
+      paper_width: paperWidth,
+      print_mode: printMode,
+      ...(printerOverride ? { printer_name: printerOverride } : {}),
+    };
+    const sent = await printSlip(payload);
+    if (sent === true) showToast('Test receipt sent to printer', 'success');
+    else if (!sent) window.print();
+  } finally {
+    modalPrintInFlight = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
+  }
 }
 
 // -------------------------------------------------------------
@@ -888,7 +972,7 @@ export function renderZReport(stats) {
   // /api/dashboard serves the period shape; tolerate the legacy flat shape.
   const c = stats.current || stats;
   const st = stats.standing || stats;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
 
   const moneyRow = (l, v) => `<div style="display:flex;justify-content:space-between;"><span>${l}:</span><span>${printMoney(v)}</span></div>`;
@@ -948,7 +1032,7 @@ export function renderPeriodSummary(s) {
   if (!printable) return;
   const c = s.current || {};
   const st = s.standing || {};
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
 
   const moneyRow = (l, v) => `<div style="display:flex;justify-content:space-between;"><span>${l}:</span><span>${printMoney(v)}</span></div>`;
@@ -956,9 +1040,12 @@ export function renderPeriodSummary(s) {
   const fday = d => new Date(d + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   const fdayY = d => new Date(d + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
   const names = { day: 'DAILY', '3d': '3-DAY', '7d': 'WEEKLY', '30d': 'MONTHLY', '365d': 'YEARLY', custom: 'CUSTOM' };
-  const span = s.period === 'day' ? fday(s.range.to)
-    : s.period === '365d' ? `${fdayY(s.range.from)} - ${fdayY(s.range.to)}`
-    : `${fday(s.range.from)} - ${fday(s.range.to)}`;
+  const rangeFrom = s.range?.from || '';
+  const rangeTo = s.range?.to || '';
+  const span = !rangeFrom && !rangeTo ? ''
+    : s.period === 'day' ? fday(rangeTo || rangeFrom)
+    : s.period === '365d' ? `${fdayY(rangeFrom)} - ${fdayY(rangeTo)}`
+    : `${fday(rangeFrom)} - ${fday(rangeTo)}`;
 
   const tops = ((s.products || {}).products || []).slice(0, 5);
   const dead = s.dead_stock || [];
@@ -1009,7 +1096,7 @@ export function renderPeriodSummary(s) {
 export function renderPickupReadyNotice(ticket) {
   const printable = document.getElementById('printable-receipt');
   if (!printable) return;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
   printable.innerHTML = `
     <div style="text-align:center;">
@@ -1032,6 +1119,7 @@ export function renderPickupReadyNotice(ticket) {
       Your unit is repaired and ready for pickup.<br>
       Please present this notice and settle any balance at the counter.
     </div>`;
+  applyPrintPageSize();
 }
 
 // The ticket fetch failed: a minimal local notice from the button's own data,
@@ -1039,7 +1127,7 @@ export function renderPickupReadyNotice(ticket) {
 export function renderPickupFallbackNotice(refCode) {
   const printable = document.getElementById('printable-receipt');
   if (!printable) return;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
   printable.innerHTML = `
     <div style="text-align:center;">
@@ -1054,6 +1142,7 @@ export function renderPickupFallbackNotice(refCode) {
       Ticket details could not be loaded.<br>
       Please verify the unit and any balance at the counter.
     </div>`;
+  applyPrintPageSize();
 }
 
 // End-of-day / shift Z-Read handover slip: tries raw ESC/POS printer queue first,
@@ -1061,7 +1150,7 @@ export function renderPickupFallbackNotice(refCode) {
 export function renderZReadBrowser(reconcile) {
   const printable = document.getElementById('printable-receipt');
   if (!printable || !reconcile) return false;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
   const rowHtml = (l, v, bold = false) => `<div style="display:flex;justify-content:space-between;${bold ? 'font-weight:bold;' : ''}"><span>${escHtml(l)}</span><span>${escHtml(v)}</span></div>`;
   const methods = Object.entries(reconcile.buckets || {});
@@ -1135,7 +1224,7 @@ export function printCustomerSoa(details) {
   }
   const printable = document.getElementById('printable-receipt');
   if (!printable) return;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
   const unpaid = (details.sales || []).filter(s => !s.voided && Number(s.credit_balance) > 0.001);
   const balance = Number(details.total_credit_balance || 0);
@@ -1226,7 +1315,7 @@ export function printSkuLabels(items) {
   const printable = document.getElementById('printable-receipt');
   if (!printable) return;
   const missingSkuCount = list.filter(it => !String(it.sku_barcode || '').trim()).length;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = paperClassFor();
   printable.className = `${paperClass} hidden`;
   printable.innerHTML = list.map(it => {
     const code = String(it.sku_barcode || '').trim() || `SKU-${it.id}`;
@@ -1253,7 +1342,9 @@ export function printSkuLabels(items) {
 export function renderClaimStub(job) {
   const printable = document.getElementById('printable-receipt');
   if (!printable) return;
-  const paperClass = S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm';
+  const paperClass = typeof paperClassFor === 'function'
+    ? paperClassFor()
+    : (S.shopSettings.receipt_paper_width === '58mm' ? 'thermal-58mm' : 'thermal-80mm');
   printable.className = `${paperClass} hidden`;
   const lines = Array.isArray(job.items) ? job.items : [];
   const itemsHtml = lines.map(it => {

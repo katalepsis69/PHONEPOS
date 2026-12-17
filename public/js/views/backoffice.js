@@ -1,6 +1,6 @@
 import { S } from '../state.js';
 import { t } from '../i18n.js';
-import { closeModal, confirmModal, describeLoadFailure, escHtml, fmtMoney, formatDateOnly, formatDateTime, inputModal, openModal, showSkeleton, showToast, updateTablePager, warrantyDays } from '../ui.js';
+import { closeModal, confirmModal, copyTextSafe, describeLoadFailure, escHtml, fmtMoney, formatDateOnly, formatDateTime, hasBlockingGate, inputModal, openModal, showSkeleton, showToast, updateTablePager, warrantyDays } from '../ui.js';
 import { hasElevation, isStaff, requireManagerPin, syncCloudUi } from '../auth.js';
 import { autoPrintEnabled, formatPhPhone, loadCustomerSuggestions, loadPosCatalog } from '../views/pos.js';
 import { autoPrintSlip, printCustomerSoa, printPeriodSummary, printSlip, printZReadSlip, renderReceipt, renderSettlementReceipt, shopIdentityIsPlaceholder } from '../receipts.js';
@@ -514,23 +514,6 @@ export function utangAgeBadge(c) {
     html: `<span class="tag tag--danger" title="Oldest unpaid balance is ${days} days old">${band}d+</span>`,
     label: `${band}d+`
   };
-}
-
-async function copyTextSafe(text) {
-  if (navigator.clipboard?.writeText) {
-    try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.left = '-9999px';
-  const host = document.querySelector('.modal-backdrop:not(.hidden)') || document.body;
-  host.appendChild(ta);
-  ta.select();
-  let ok = false;
-  try { ok = document.execCommand('copy'); } catch (_) {}
-  ta.remove();
-  return ok;
 }
 
 export function buildUtangReminderText(details) {
@@ -1125,10 +1108,15 @@ export async function loadSalesHistory(more = false) {
     if (request !== salesRequest) return;
     salesHistoryRows = salesHistoryRows.concat(page);
     salesHistoryOffset += page.length;
-    renderSalesHistory(salesHistoryRows);
+    const tbody = document.getElementById('sales-tbody');
+    if (more && tbody && page.length > 0 && tbody.children.length > 0) {
+      tbody.querySelector('[data-action="sales-more"]')?.closest('tr')?.remove();
+      tbody.insertAdjacentHTML('beforeend', page.map(renderSalesRow).join(''));
+    } else if (!more || salesHistoryRows.length === 0) {
+      renderSalesHistory(salesHistoryRows);
+    }
     // A full page back means older rows probably exist; the footer asks for
     // them instead of silently truncating the shop's history at the default.
-    const tbody = document.getElementById('sales-tbody');
     if (tbody && page.length === SALES_PAGE_SIZE) {
       tbody.insertAdjacentHTML('beforeend', `<tr><td colspan="9" class="py-2 text-center"><button type="button" class="chip" data-action="sales-more">Load older sales</button></td></tr>`);
     }
@@ -1151,31 +1139,14 @@ export async function loadSalesHistory(more = false) {
   }
 }
 
-export function renderSalesHistory(sales) {
-  const tbody = document.getElementById('sales-tbody');
-  if (!tbody) return;
-
-  if (sales.length === 0) {
-    tbody.innerHTML = `
-      <tr><td colspan="9">
-        <div class="empty">
-          <div class="empty__icon"><i class="ph ph-receipt w-5 h-5"></i></div>
-          <div class="empty__title">No sales match this filter</div>
-          <p class="empty__body">Completed orders show up here with their receipt and balance.</p>
-        </div>
-      </td></tr>
-    `;
-    return;
-  }
-
-  tbody.innerHTML = sales.map(s => {
-    const hasDebt = s.credit_balance > 0.001;
-    const methodTag = (s.payment_method === 'gcash' || s.payment_method === 'transfer')
-      ? `<span class="tag tag--info">${escHtml(s.payment_method)}</span>`
-      : (s.payment_method === 'credit'
-        ? `<span class="tag tag--warn">${escHtml(s.payment_method)}</span>`
-        : `<span class="tag">${escHtml(s.payment_method)}</span>`);
-      return `
+function renderSalesRow(s) {
+  const hasDebt = s.credit_balance > 0.001;
+  const methodTag = (s.payment_method === 'gcash' || s.payment_method === 'transfer')
+    ? `<span class="tag tag--info">${escHtml(s.payment_method)}</span>`
+    : (s.payment_method === 'credit'
+      ? `<span class="tag tag--warn">${escHtml(s.payment_method)}</span>`
+      : `<span class="tag">${escHtml(s.payment_method)}</span>`);
+  return `
       <tr>
         <td class="font-mono font-bold">${escHtml(s.sale_code)}
           ${s.voided ? ` <span class="tag tag--danger">VOIDED</span>` : ''}
@@ -1208,7 +1179,26 @@ export function renderSalesHistory(sales) {
         </td>
       </tr>
     `;
-  }).join('');
+}
+
+export function renderSalesHistory(sales) {
+  const tbody = document.getElementById('sales-tbody');
+  if (!tbody) return;
+
+  if (sales.length === 0) {
+    tbody.innerHTML = `
+      <tr><td colspan="9">
+        <div class="empty">
+          <div class="empty__icon"><i class="ph ph-receipt w-5 h-5"></i></div>
+          <div class="empty__title">No sales match this filter</div>
+          <p class="empty__body">Completed orders show up here with their receipt and balance.</p>
+        </div>
+      </td></tr>
+    `;
+    return;
+  }
+
+  tbody.innerHTML = sales.map(renderSalesRow).join('');
 }
 
 export async function viewSaleDetails(saleId) {
@@ -1288,7 +1278,10 @@ export async function loadExceptions(days = null, date = null) {
     html += `<div><strong>Audit chain:</strong> ${chainText}</div>`;
     panel.innerHTML = html;
   } catch (_) {
-    if (request === exceptionsRequest) $id('exceptions-panel').textContent = 'Could not load exceptions. Refresh the report to retry.';
+    if (request === exceptionsRequest) {
+      const panel = $id('exceptions-panel');
+      if (panel) panel.textContent = 'Could not load exceptions. Refresh the report to retry.';
+    }
   }
 }
 
@@ -1933,7 +1926,6 @@ export async function loadDashboardData(opts = {}) {
   const request = ++dashboardRequest;
   wireDashboardControls();
   if (!silent) syncPeriodUi();
-  if (typeof syncCloudUi === 'function') syncCloudUi();
   try {
     loadDashboardData._silentTicks = silent ? (loadDashboardData._silentTicks || 0) + 1 : 0;
     const litePoll = silent && Boolean(lastDash) && (loadDashboardData._silentTicks % 3 !== 0);
@@ -2354,40 +2346,40 @@ function ensureUninstallResetModal() {
       role="dialog" aria-modal="true" aria-labelledby="uninstall-reset-title">
       <div class="modal-card w-full max-w-md">
         <div class="modal-card__head">
-          <h3 id="uninstall-reset-title" class="modal-card__title"><i class="ph ph-warning-circle w-4 h-4 text-[var(--danger)]"></i> Uninstall or Reset Everything</h3>
+          <h3 id="uninstall-reset-title" class="modal-card__title"><i class="ph ph-warning-circle w-4 h-4 text-[var(--danger)]"></i> <span data-i18n="uninstall.title">${escHtml(t('uninstall.title', 'Uninstall or Reset Everything'))}</span></h3>
           <button type="button" id="uninstall-reset-x" class="modal-card__x" aria-label="Close">
             <i class="ph ph-x w-4 h-4"></i>
           </button>
         </div>
         <form id="form-uninstall-reset" class="modal-card__body space-y-3">
-          <p class="foot-note">Choose an action and enter your Manager PIN / password to continue.</p>
+          <p class="foot-note" data-i18n="uninstall.hint">${escHtml(t('uninstall.hint', 'Choose an action and enter your Manager PIN / password to continue.'))}</p>
           <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
             <input type="radio" name="uninstall-reset-choice" value="uninstall" checked class="mt-1 shrink-0">
             <div class="min-w-0 flex-1 space-y-0.5">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="text-xs font-semibold text-[var(--txt)]">1. Uninstall Everything</span>
-                <span class="tag tag--danger text-[11px]">Default</span>
+                <span class="text-xs font-semibold text-[var(--txt)]" data-i18n="uninstall.opt_uninstall_title">${escHtml(t('uninstall.opt_uninstall_title', '1. Uninstall Everything'))}</span>
+                <span class="tag tag--danger text-[11px]" data-i18n="uninstall.opt_default_tag">${escHtml(t('uninstall.opt_default_tag', 'Default'))}</span>
               </div>
-              <p class="foot-note">Removes TechParts POS, background service, shop database, backups, and logs.</p>
+              <p class="foot-note" data-i18n="uninstall.opt_uninstall_desc">${escHtml(t('uninstall.opt_uninstall_desc', 'Saves a safety database backup to Desktop, then removes TechParts POS, background service, shop database, backups, and logs.'))}</p>
             </div>
           </label>
           <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
             <input type="radio" name="uninstall-reset-choice" value="reset" class="mt-1 shrink-0">
             <div class="min-w-0 flex-1 space-y-0.5">
-              <span class="text-xs font-semibold text-[var(--txt)] block">2. Reset Everything</span>
-              <p class="foot-note">Wipes all parts, sales, customers, staff, settings, and backups, and resets Manager PIN to 1234. Keeps the app installed.</p>
+              <span class="text-xs font-semibold text-[var(--txt)] block" data-i18n="uninstall.opt_reset_title">${escHtml(t('uninstall.opt_reset_title', '2. Reset Everything'))}</span>
+              <p class="foot-note" data-i18n="uninstall.opt_reset_desc">${escHtml(t('uninstall.opt_reset_desc', 'Wipes all parts, sales, customers, staff, settings, and backups, and resets Manager PIN to 1234. Keeps the app installed.'))}</p>
             </div>
           </label>
           <div class="field">
-            <label class="field__label" for="uninstall-reset-pin">Manager password / PIN *</label>
+            <label class="field__label" for="uninstall-reset-pin" data-i18n="uninstall.pin_label">${escHtml(t('uninstall.pin_label', 'Manager password / PIN *'))}</label>
             <input type="password" id="uninstall-reset-pin" required autocomplete="off"
-              data-lpignore="true" data-1p-ignore="true" placeholder="Enter manager PIN"
+              data-lpignore="true" data-1p-ignore="true" data-i18n-ph="uninstall.pin_ph" placeholder="${escHtml(t('uninstall.pin_ph', 'Enter manager PIN'))}"
               class="w-full px-3 py-2 text-xs font-mono">
           </div>
           <p id="uninstall-reset-error" class="text-xs stock--out hidden" role="status"></p>
           <div class="modal-card__foot px-0 pb-0 pt-1">
-            <button type="button" id="uninstall-reset-cancel" class="btn-quiet">Cancel</button>
-            <button type="submit" id="uninstall-reset-submit" class="btn-primary btn-primary--danger">Continue</button>
+            <button type="button" id="uninstall-reset-cancel" class="btn-quiet" data-i18n="import.cancel">${escHtml(t('import.cancel', 'Cancel'))}</button>
+            <button type="submit" id="uninstall-reset-submit" class="btn-primary btn-primary--danger" data-i18n="uninstall.continue">${escHtml(t('uninstall.continue', 'Continue'))}</button>
           </div>
         </form>
       </div>
@@ -2410,7 +2402,7 @@ function ensureUninstallResetModal() {
     const errEl = document.getElementById('uninstall-reset-error');
     const cleanPin = String(pinInput?.value || '').trim();
     if (!cleanPin) {
-      if (errEl) { errEl.textContent = 'Manager password / PIN is required.'; errEl.classList.remove('hidden'); }
+      if (errEl) { errEl.textContent = t('uninstall.pin_required', 'Manager password / PIN is required.'); errEl.classList.remove('hidden'); }
       pinInput?.focus();
       return;
     }
@@ -2418,11 +2410,15 @@ function ensureUninstallResetModal() {
     const isReset = choice === 'reset';
     const ok = await confirmModal(
       isReset
-        ? 'This will erase ALL inventory, sales, customers, staff, settings, and backups, and reset the Manager PIN to 1234. This cannot be undone.'
-        : 'This will permanently uninstall TechParts POS and delete ALL shop records, database files, backups, and logs. This cannot be undone.',
+        ? t('uninstall.confirm_reset_msg', 'This will erase ALL inventory, sales, customers, staff, settings, and backups, and reset the Manager PIN to 1234. This cannot be undone.')
+        : t('uninstall.confirm_uninstall_msg', 'This will save a safety database backup first, then permanently uninstall TechParts POS and delete ALL installed files, database files, backups, and logs. This cannot be undone.'),
       {
-        title: isReset ? 'Reset everything to factory defaults?' : 'Uninstall everything permanently?',
-        yes: isReset ? 'Reset Everything' : 'Uninstall Everything',
+        title: isReset
+          ? t('uninstall.confirm_reset_title', 'Reset everything to factory defaults?')
+          : t('uninstall.confirm_uninstall_title', 'Uninstall everything permanently?'),
+        yes: isReset
+          ? t('uninstall.confirm_reset_yes', 'Reset Everything')
+          : t('uninstall.confirm_uninstall_yes', 'Uninstall Everything'),
         danger: true
       }
     );
@@ -2463,6 +2459,7 @@ function ensureUninstallResetModal() {
           <div style="max-width: 440px; text-align: center; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 32px;">
             <h2 style="font-size: 1.25rem; font-weight: 700; margin-bottom: 8px;">TechParts POS Uninstalled</h2>
             <p style="color: #94a3b8; font-size: 0.875rem; margin-bottom: 12px;">The application, background service, shop database, backups, and logs are being removed.</p>
+            ${data.backup_path ? `<p style="color: #cbd5e1; font-size: 0.75rem; margin-bottom: 12px; word-break: break-all;">Safety backup saved to: <code>${escHtml(data.backup_path)}</code></p>` : ''}
             <p style="color: #64748b; font-size: 0.75rem; margin-bottom: 0;">You can now close this browser window.</p>
           </div>
         </div>`;
@@ -2496,7 +2493,7 @@ export async function uninstallEverything() {
 export async function shutdownServer() {
   if (S.serviceMode) {
     document.body.innerHTML = `
-      <div style="min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #0b1120; color: #f1f5f9; font-family: sans-serif; padding: 24px;">
+      <div style="min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #0b1120; color: #f1f5f9; font-family: sans-serif; padding: 24px;">
         <div style="max-width: 420px; text-align: center; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 32px; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5);">
           <div style="width: 48px; height: 48px; border-radius: 9999px; background: rgba(16, 185, 129, 0.15); color: #10b981; display: flex; align-items: center; justify-content: center; margin: 0 auto 16px;">
             <svg style="width: 24px; height: 24px;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
@@ -2518,7 +2515,7 @@ export async function shutdownServer() {
   
   const showShutdownScreen = () => {
     document.body.innerHTML = `
-      <div style="min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #0b1120; color: #f1f5f9; font-family: sans-serif; padding: 24px;">
+      <div style="min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #0b1120; color: #f1f5f9; font-family: sans-serif; padding: 24px;">
         <div style="max-width: 420px; text-align: center; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 32px; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5);">
           <div style="width: 48px; height: 48px; border-radius: 9999px; background: rgba(16, 185, 129, 0.15); color: #10b981; display: flex; align-items: center; justify-content: center; margin: 0 auto 16px;">
             <svg style="width: 24px; height: 24px;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
@@ -2702,6 +2699,7 @@ export function openUpdateModal() {
 
 export async function checkForAppUpdates(silent = false) {
   if (_updateCheckInFlight || _updateApplyInFlight) return;
+  if (silent && (!S.sessionToken || hasBlockingGate())) return;
   const statusEl = document.getElementById('update-status-msg');
   const applyBtn = document.getElementById('btn-apply-update');
   const releaseLink = document.getElementById('update-release-link');
@@ -2717,6 +2715,7 @@ export async function checkForAppUpdates(silent = false) {
   try {
     const res = await fetch('/api/system/update/check');
     const data = await res.json();
+    if (silent && (!S.sessionToken || hasBlockingGate())) return;
     _lastUpdateCheck = data;
 
     if (versionEl && data.currentVersion) {
@@ -2769,10 +2768,14 @@ export async function checkForAppUpdates(silent = false) {
         });
       }
 
-      // Boot and background checks stay chip-only: a modal over the counter on
-      // app start interrupts the shift for a notification. A manual check from
-      // Settings pops the full notification.
-      if (!silent) {
+      // Pop up once per session per release after signing in (never over a gate
+      // or an active modal); manual checks from Settings always open it.
+      const promptKey = `tp_update_prompted_${data.latestVersion || 'latest'}`;
+      let alreadyPrompted = false;
+      try { alreadyPrompted = Boolean(sessionStorage.getItem(promptKey)); } catch (_) {}
+      const canAutoPrompt = Boolean(S.sessionToken) && !hasBlockingGate() && !(S.modalStack?.length);
+      if (!silent || (!alreadyPrompted && canAutoPrompt)) {
+        try { sessionStorage.setItem(promptKey, '1'); } catch (_) {}
         openModal('modal-update');
         showToast(t('update.available_toast', 'Update %s is available!').replace('%s', data.latestVersion), 'info');
       }
@@ -2845,7 +2848,7 @@ export async function applyAppUpdate() {
       _updateApplyInFlight = false;
       if (_updateProgressTimer) { clearInterval(_updateProgressTimer); _updateProgressTimer = null; }
       document.body.innerHTML = `
-        <div style="min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: var(--app-bg); color: var(--txt); font-family: var(--font-text, system-ui, sans-serif); padding: 24px;">
+        <div style="min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: var(--app-bg); color: var(--txt); font-family: var(--font-text, system-ui, sans-serif); padding: 24px;">
           <div style="max-width: 440px; width: 100%; text-align: center; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 36px 28px; box-shadow: 0 20px 40px -15px rgba(0, 0, 0, 0.1);">
             <div style="position: relative; width: 64px; height: 64px; margin: 0 auto 20px;">
               <div style="width: 64px; height: 64px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);">
@@ -2925,7 +2928,7 @@ function watchForRegisterBack(clockEl, onStalled, limitS) {
 // which is exactly what a hung update looks like from the counter.
 function showUpdateHandoffStalled(releaseUrl, waitedS) {
   document.body.innerHTML = `
-    <div style="min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: var(--app-bg); color: var(--txt); font-family: var(--font-text, system-ui, sans-serif); padding: 24px;">
+    <div style="min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: var(--app-bg); color: var(--txt); font-family: var(--font-text, system-ui, sans-serif); padding: 24px;">
       <div style="max-width: 480px; width: 100%; text-align: center; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 36px 32px; box-shadow: 0 20px 40px -15px rgba(0, 0, 0, 0.1);">
         <div style="width: 56px; height: 56px; border-radius: 14px; background: var(--warn-bg, #FBF3DB); border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; margin: 0 auto 20px; color: var(--warn, #7A5200);">
           <i class="ph ph-warning" style="font-size: 1.75rem;"></i>

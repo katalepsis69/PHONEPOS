@@ -87,7 +87,10 @@ test('applyAppearance puts Dim and Paper on the right base theme and keeps the c
   applyAppearance(readAppearance());
   assert.ok(classes.has('dark') && !classes.has('light'));
   assert.equal(dataset.tone, 'dim');
-  assert.match(props['--accent-hi'], /#fff/);
+  assert.equal(props['--accent-hi'], mix('#5b86f5', '#ffffff', 0.65));
+  assert.doesNotMatch(props['--accent-hi'], /color-mix/);
+  assert.doesNotMatch(props['--accent-soft'], /color-mix/);
+  assert.doesNotMatch(props['--accent-line'], /color-mix/);
   assert.equal(JSON.parse(store.techparts_appearance).mode, 'dim', 'applying Dim must not rewrite it to dark');
 
   store.techparts_appearance = JSON.stringify({ mode: 'paper' });

@@ -623,7 +623,7 @@
                     <i class="ph ph-download-simple w-3.5 h-3.5"></i> Export
                   </button>
                   <button type="button" class="btn-mini" data-action="import-csv"
-                    data-i18n-title="inv.import_tt" title="Import parts from Excel or CSV (uses markup from Settings > Store)">
+                    data-i18n-title="inv.import_tt" title="Import parts from Excel or CSV">
                     <i class="ph ph-upload-simple w-3.5 h-3.5"></i> <span data-i18n="inv.import">Import</span>
                   </button>
                 </span>
@@ -672,7 +672,7 @@
           </section>
 
           <section class="panel flex-1 min-h-0">
-            <p id="inv-bulk-hint" class="inv-bulk-hint" data-i18n="inv.bulk_hint">Check parts to edit prices, recalculate markup, or change location.</p>
+            <p id="inv-bulk-hint" class="inv-bulk-hint" data-i18n="inv.bulk_hint">Check parts to edit prices, details, or location.</p>
             <!-- Floating bulk action toolbar -->
             <div id="inv-bulk-bar" class="inv-bulk-bar hidden" aria-live="polite">
               <div class="flex items-center gap-2">
@@ -1511,7 +1511,7 @@
         </nav>
 
         <form id="form-settings" class="settings-panes">
-          <!-- STORE: shop identity, GCash, receipt footer, warranty, markups, and counter thresholds -->
+          <!-- STORE: shop identity, GCash, receipt footer, warranty, and counter thresholds -->
           <section class="settings-pane" data-settings-pane="store" role="tabpanel" aria-labelledby="settings-tab-btn-store">
             <div class="settings-pane__body space-y-3">
               <!-- Business Profile & Operating Mode Presets -->
@@ -1613,37 +1613,15 @@
                 </div>
               </div>
 
-              <!-- Pricing Markups, Warranty & Guardrails -->
+              <!-- Warranty & Guardrails -->
               <div class="p-3 rounded-lg border border-[var(--line-soft)] bg-[var(--surface)] space-y-3">
-                <div class="grid grid-cols-3 gap-3">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div class="field">
                     <label class="field__label" for="settings-warranty-days">Warranty (days)</label>
                     <input type="number" id="settings-warranty-days" min="0" max="365" value="7"
                       class="w-full px-3 py-1.5 text-xs font-mono">
+                    <p class="foot-note">Default receipt warranty window.</p>
                   </div>
-                  <div class="field">
-                    <label class="field__label" for="settings-default-retail-markup">Retail markup (%)</label>
-                    <input type="number" id="settings-default-retail-markup" min="0" max="500" value="50"
-                      class="w-full px-3 py-1.5 text-xs font-mono">
-                  </div>
-                  <div class="field">
-                    <label class="field__label" for="settings-default-wholesale-markup">Wholesale markup (%)</label>
-                    <input type="number" id="settings-default-wholesale-markup" min="0" max="500" value="20"
-                      class="w-full px-3 py-1.5 text-xs font-mono">
-                  </div>
-                </div>
-                <div id="settings-markup-preview" class="px-2.5 py-1.5 rounded bg-[var(--surface-2)] border border-[var(--line-soft)] text-xs font-mono text-[var(--txt-2)]">
-                  Example P1,000 capital: P1,500.00 retail / P1,200.00 wholesale
-                </div>
-                <p class="foot-note" data-i18n="settings.markup_note">Markup applied when importing parts with blank prices or recalculating in bulk.</p>
-
-                <div class="field">
-                  <label class="field__label" for="settings-warranty-policy">Warranty policy text <span
-                      class="field__opt">printed on slips</span></label>
-                  <textarea id="settings-warranty-policy" rows="2" class="w-full p-2 text-xs font-mono"></textarea>
-                </div>
-
-                <div class="grid grid-cols-2 gap-3 pt-1">
                   <div class="field">
                     <label class="field__label" for="settings-settle-threshold">Utang manager threshold <span class="field__opt">peso</span></label>
                     <input type="number" id="settings-settle-threshold" min="0" step="1" value="500"
@@ -1656,6 +1634,12 @@
                       class="w-full px-3 py-1.5 text-xs font-mono">
                     <p class="foot-note">Drawer differences above this appear on Exceptions.</p>
                   </div>
+                </div>
+
+                <div class="field">
+                  <label class="field__label" for="settings-warranty-policy">Warranty policy text <span
+                      class="field__opt">printed on slips</span></label>
+                  <textarea id="settings-warranty-policy" rows="2" class="w-full p-2 text-xs font-mono"></textarea>
                 </div>
               </div>
             </div>
@@ -1754,12 +1738,15 @@
           <!-- PRINTING: 2-col hardware controls + live receipt paper preview -->
           <section class="settings-pane hidden" data-settings-pane="printing" role="tabpanel" aria-labelledby="settings-tab-btn-printing">
             <div class="settings-pane__body">
-              <div class="grid grid-cols-1 md:grid-cols-[1.08fr_0.92fr] gap-4 items-start">
+              <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,0.92fr)_minmax(360px,1.08fr)] gap-4 items-start">
                 <div class="space-y-3">
                   <div class="field">
-                    <label class="field__label" for="settings-printer">Receipt printer</label>
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="field__label" for="settings-printer">Receipt printer</label>
+                      <span id="settings-printer-status" class="printer-status" data-state="checking" role="status" aria-live="polite">Checking...</span>
+                    </div>
                     <div class="grid grid-cols-[1fr_auto] gap-2 items-center mt-1">
-                      <select id="settings-printer" class="w-full px-3 py-1.5 text-xs" disabled>
+                      <select id="settings-printer" class="w-full pl-3 pr-7 py-1.5 text-xs" disabled>
                         <option value="">Detecting printers...</option>
                       </select>
                       <button type="button" class="btn-mini shrink-0" data-action="refresh-printers">
@@ -1767,20 +1754,24 @@
                       </button>
                     </div>
                     <p id="settings-printer-note" class="foot-note mt-1" role="status"></p>
-                    <p class="foot-note">Receipts print straight to this queue with no dialog. Check the USB cable and click Refresh if empty.</p>
+                    <p id="settings-printer-hint" class="foot-note">Auto uses Direct ESC/POS for thermal rolls and OS driver for inkjet, laser, A4/A5, or PDF.</p>
                   </div>
 
                   <div class="grid grid-cols-2 gap-2.5">
                     <div class="field">
-                      <label class="field__label" for="settings-paper-width">Roll width</label>
-                      <select id="settings-paper-width" class="w-full px-3 py-1.5 text-xs">
-                        <option value="80mm">80mm Desktop POS</option>
-                        <option value="58mm">58mm Pocket POS</option>
+                      <label class="field__label" for="settings-paper-width">Paper format</label>
+                      <select id="settings-paper-width" class="w-full pl-3 pr-7 py-1.5 text-xs">
+                        <option value="auto">Auto (match printer)</option>
+                        <option value="80mm">80mm Thermal Roll</option>
+                        <option value="76mm">76mm Impact / POS Roll</option>
+                        <option value="58mm">58mm Pocket Thermal</option>
+                        <option value="a5">A5 Half-Page Sheet</option>
+                        <option value="a4">A4 Full-Page Sheet</option>
                       </select>
                     </div>
                     <div class="field">
                       <label class="field__label" for="settings-template">Receipt template</label>
-                      <select id="settings-template" class="w-full px-3 py-1.5 text-xs">
+                      <select id="settings-template" class="w-full pl-3 pr-7 py-1.5 text-xs">
                         <option value="standard">Standard (Default)</option>
                         <option value="compact">Compact: saves paper</option>
                         <option value="boxed">Boxed: framed total</option>
@@ -1790,15 +1781,25 @@
                     </div>
                   </div>
 
-                  <div class="field">
-                    <label class="field__label" for="settings-item-rows">Item rows</label>
-                    <select id="settings-item-rows" class="w-full px-3 py-1.5 text-xs">
-                      <option value="auto">Auto: one line when the name fits (Default)</option>
-                      <option value="two_line">Always two lines</option>
-                      <option value="one_line">Always one line</option>
-                    </select>
-                    <p class="foot-note">Used by Standard, Compact, Boxed and Airy. Grid sets its own columns.</p>
+                  <div class="grid grid-cols-2 gap-2.5">
+                    <div class="field">
+                      <label class="field__label" for="settings-print-mode">Print method</label>
+                      <select id="settings-print-mode" class="w-full pl-3 pr-7 py-1.5 text-xs">
+                        <option value="auto">Auto (detect printer)</option>
+                        <option value="escpos">Direct Thermal (ESC/POS)</option>
+                        <option value="browser">OS / Browser Driver</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="settings-item-rows">Item rows</label>
+                      <select id="settings-item-rows" class="w-full pl-3 pr-7 py-1.5 text-xs">
+                        <option value="auto">Auto (fit 1 line)</option>
+                        <option value="two_line">Always two lines</option>
+                        <option value="one_line">Always one line</option>
+                      </select>
+                    </div>
                   </div>
+                  <p class="foot-note -mt-1">Item rows apply to Standard, Compact, Boxed and Airy. Grid sets its own columns.</p>
 
                   <div class="p-3 rounded-lg border border-[var(--line-soft)] bg-[var(--surface-2)] space-y-2.5">
                     <div class="flex items-center justify-between gap-2">
@@ -1807,8 +1808,8 @@
                         <span class="foot-note">Prints immediately on checkout.</span>
                       </div>
                       <div class="seg shrink-0" role="group" aria-label="Auto-print after sale">
-                        <button type="button" class="seg-btn" data-action="autoprint-set" data-on="1">On</button>
-                        <button type="button" class="seg-btn" data-action="autoprint-set" data-on="0">Off</button>
+                        <button type="button" class="seg-btn" data-action="autoprint-set" data-on="1" aria-pressed="false">On</button>
+                        <button type="button" class="seg-btn" data-action="autoprint-set" data-on="0" aria-pressed="false">Off</button>
                       </div>
                     </div>
                     <div class="pt-2 border-t border-[var(--line-soft)] flex items-center justify-between gap-2">
@@ -1828,12 +1829,16 @@
                     <span class="field__label" id="receipt-preview-label">Paper preview</span>
                     <span id="printing-width-badge" class="tag font-mono text-[11px]">80mm · 48 col</span>
                   </div>
-                  <pre id="settings-receipt-preview" class="receipt-preview receipt-preview--tall" role="status" aria-labelledby="receipt-preview-label">Loading preview...</pre>
-                  <p class="foot-note">Live thermal layout output for a sample sale.</p>
+                  <div class="receipt-stage">
+                    <pre id="settings-receipt-preview" class="receipt-preview" data-paper="80mm" role="status" aria-labelledby="receipt-preview-label">Loading preview...</pre>
+                  </div>
+                  <p id="receipt-preview-caption" class="foot-note">Live thermal roll layout for a sample sale.</p>
                 </div>
               </div>
             </div>
             <div class="settings-pane__foot">
+              <span class="foot-note mr-auto">Auto-print is per computer; printer and layout apply shop-wide.</span>
+              <button type="button" data-action="close-modal" data-modal="modal-settings" class="btn-quiet">Cancel</button>
               <button type="submit" class="btn-primary">Save changes</button>
             </div>
           </section>
@@ -2452,7 +2457,6 @@
           <label class="field__label" for="bulk-action-type" data-i18n="bulk.action_label">Action to perform</label>
           <select id="bulk-action-type" class="w-full px-2.5 py-1.5 text-xs">
             <option value="adjust_price" data-i18n="bulk.opt_adjust_price">Adjust prices (+/- amount or %)</option>
-            <option value="recalculate_markup" data-i18n="bulk.opt_recalculate">Recalculate prices from capital (% markup)</option>
             <option value="update_fields" data-i18n="bulk.opt_update_fields">Update details (supplier, location, min alert)</option>
             <option value="archive" data-i18n="bulk.opt_archive">Archive selected parts</option>
             <option value="unarchive" data-i18n="bulk.opt_unarchive">Restore / unarchive selected parts</option>
@@ -2486,24 +2490,7 @@
           </div>
         </div>
 
-        <!-- 2. Recalculate markup panel -->
-        <div id="bulk-panel-recalculate" class="space-y-3 hidden">
-          <p class="foot-note" data-i18n="bulk.recalc_note">Recalculates selling prices from each selected part's Capital.</p>
-          <div class="grid grid-cols-2 gap-2">
-            <div class="field">
-              <label class="field__label" for="bulk-retail-markup" data-i18n="bulk.retail_markup">Retail Markup (%)</label>
-              <input type="number" id="bulk-retail-markup" min="0" max="500" step="1" value="50" class="w-full px-2.5 py-1.5 text-xs font-mono">
-              <p class="foot-note" data-i18n="bulk.retail_formula">Retail = Capital + Retail %</p>
-            </div>
-            <div class="field">
-              <label class="field__label" for="bulk-wholesale-markup" data-i18n="bulk.wholesale_markup">Wholesale Markup (%)</label>
-              <input type="number" id="bulk-wholesale-markup" min="0" max="500" step="1" value="20" class="w-full px-2.5 py-1.5 text-xs font-mono">
-              <p class="foot-note" data-i18n="bulk.wholesale_formula">Wholesale = Capital + Wholesale %</p>
-            </div>
-          </div>
-        </div>
-
-        <!-- 3. Update fields panel -->
+        <!-- 2. Update fields panel -->
         <div id="bulk-panel-fields" class="space-y-3 hidden">
           <p class="foot-note" data-i18n="bulk.fields_note">Leave blank any fields you do not wish to change.</p>
           <div class="field">
@@ -2533,12 +2520,12 @@
           </div>
         </div>
 
-        <!-- 4. Archive/unarchive panel -->
+        <!-- 3. Archive/unarchive panel -->
         <div id="bulk-panel-archive" class="space-y-2 hidden">
           <p id="bulk-archive-info" class="foot-note" data-i18n="bulk.archive_info">Selected parts will be hidden from the active catalog and POS. Stock quantity and ledger history will be preserved.</p>
         </div>
 
-        <!-- 5. Delete panel -->
+        <!-- 4. Delete panel -->
         <div id="bulk-panel-delete" class="space-y-2 hidden">
           <p class="foot-note" data-i18n="bulk.delete_info">Permanently removes the selected parts and their stock ledgers. If any item has recorded sales, past receipts and sales history stay intact.</p>
         </div>
@@ -2552,10 +2539,10 @@
   </div>
 
   <!-- UPDATE MODAL -->
-  <div id="modal-update" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden p-4 no-print">
+  <div id="modal-update" class="modal-backdrop fixed inset-0 z-[80] flex items-center justify-center hidden p-4 no-print">
     <div class="modal-card w-full max-w-sm">
       <div class="modal-card__head">
-        <h3 class="modal-card__title flex items-center gap-2">
+        <h3 id="modal-update-title" class="modal-card__title flex items-center gap-2">
           <i class="ph ph-arrow-circle-up text-[var(--pos)] w-4 h-4"></i>
           <span>Software Update</span>
         </h3>
@@ -2601,7 +2588,7 @@
   </div>
 
   <!-- CONFIRM MODAL -->
-  <div id="modal-confirm" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden">
+  <div id="modal-confirm" class="modal-backdrop fixed inset-0 z-[94] flex items-center justify-center hidden">
     <div class="modal-card w-full max-w-sm">
       <div class="modal-card__head">
         <h3 class="modal-card__title" id="confirm-title">Are you sure?</h3>
@@ -2617,7 +2604,7 @@
   </div>
 
   <!-- INPUT MODAL -->
-  <div id="modal-input" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden">
+  <div id="modal-input" class="modal-backdrop fixed inset-0 z-[94] flex items-center justify-center hidden">
     <div class="modal-card w-full max-w-sm">
       <div class="modal-card__head"><h3 class="modal-card__title" id="input-title">Enter a value</h3></div>
       <div class="modal-card__body">

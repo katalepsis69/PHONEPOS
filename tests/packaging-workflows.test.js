@@ -189,7 +189,8 @@ test('publish-release provides non-technical user release notes with zero em das
 
   // Must describe practical user features and how they work
   assert.match(notes, /Spreadsheet Import/i);
-  assert.match(notes, /Automatic Price Calculation/i);
+  assert.match(notes, /Flexible Price & Column Mapping/i);
+  assert.doesNotMatch(notes, /Automatic Price Calculation|recalculate prices from cost|default markup percentages/i);
   assert.match(notes, /Helpful Tips/i);
   assert.match(notes, /Thermal Receipt Printing/i);
   assert.match(notes, /Offline/i);
@@ -260,7 +261,7 @@ test('publish-release.ps1 parses --version and --changelog flags without positio
   assert.match(src, /if \(-not \[string\]::IsNullOrWhiteSpace\(\$Version\)\)/, 'publish-release.ps1 must apply non-empty -Version overrides');
 });
 
-test('Inno Setup installer script configures SYSTEM service, ACLs, and preserves data', () => {
+test('Inno Setup installer script configures SYSTEM service, ACLs, and full uninstall cleanup', () => {
   const issPath = path.join(ROOT_DIR, 'installer', 'TechPartsPOS.iss');
   assert.ok(fs.existsSync(issPath), 'installer/TechPartsPOS.iss must exist');
   const iss = fs.readFileSync(issPath, 'utf8');
@@ -287,7 +288,7 @@ test('Inno Setup installer script configures SYSTEM service, ACLs, and preserves
   assert.match(iss, /GrantServiceTaskRunAccess/, 'installer must grant Authenticated Users GRGX permission on TechPartsPOS-Server');
   assert.match(iss, /\(A;;GRGX;;;AU\)/, 'service task security descriptor must allow standard users to run TechPartsPOS-Server');
   assert.match(iss, /takeown\.exe[\s\S]*icacls\.exe/, 'upgrade unlock helper must take ownership and temporarily grant Administrators');
-  assert.match(iss, /InitializeUninstall/, 'installer must implement InitializeUninstall to stop service');
+  assert.doesNotMatch(iss, /function InitializeUninstall/, 'must not stop service before ConfirmUninstall prompt');
   assert.match(iss, /<\?xml version="1\.0"\?>/, 'task XML must declare version="1.0" without encoding="UTF-8"');
   assert.doesNotMatch(iss, /<\?xml[^>]*encoding=/i, 'task XML must not specify encoding= (schtasks rejects encoding="UTF-8" on UTF-8 files)');
   assert.match(iss, /SaveStringsToUTF8FileWithoutBOM\s*\(/, 'installer must write task XML without a UTF-8 BOM for schtasks');
@@ -307,8 +308,17 @@ test('Inno Setup installer script configures SYSTEM service, ACLs, and preserves
   const attribIdx = runSection.indexOf('attrib.exe');
   assert.ok(attribIdx !== -1 && attribIdx < parentLockIdx, '[Run] must apply attrib +h +s before locking parent TechPartsPOS');
 
-  const uninstallDeleteSection = iss.split(/\[UninstallDelete\]/i)[1]?.split(/\[/)[0] || '';
-  assert.doesNotMatch(uninstallDeleteSection, /\{commonappdata\}\\TechPartsPOS|ProgramData\\TechPartsPOS/i, 'UninstallDelete must never delete ProgramData/TechPartsPOS');
+  const dirsSection = iss.split(/\[Dirs\]/i)[1]?.split(/\r?\n\[/)[0] || '';
+  assert.doesNotMatch(dirsSection, /uninsneveruninstall/i, '[Dirs] must not block ProgramData removal on uninstall');
+
+  const uninstallDeleteSection = iss.split(/\[UninstallDelete\]/i)[1]?.split(/\r?\n\[/)[0] || '';
+  assert.match(uninstallDeleteSection, /\{app\}\\TechPartsPOS\.exe\.old/i, 'UninstallDelete must remove runtime TechPartsPOS.exe.old leftovers');
+  assert.match(uninstallDeleteSection, /\{commonappdata\}\\TechPartsPOS/i, 'UninstallDelete must remove ProgramData\\TechPartsPOS');
+  assert.match(iss, /UnlockDataDirForUninstall/, 'installer must recursively unlock ProgramData\\TechPartsPOS on uninstall');
+  assert.match(iss, /BackupDataBeforeUninstall/, 'installer must back up shop data and backups before deleting ProgramData');
+  assert.match(iss, /\{commondesktop\}\\TechPartsPOS-Backup/, 'installer must copy pre-uninstall backup to Public Desktop');
+  assert.match(iss, /DeletePerUserAppDataDirs/, 'installer must remove per-user AppData\\Local\\TechPartsPOS folders on uninstall');
+  assert.match(iss, /CurUninstallStepChanged[\s\S]*usUninstall[\s\S]*StopRunningServiceAndWait[\s\S]*UnlockDataDirForUninstall[\s\S]*BackupDataBeforeUninstall[\s\S]*DeletePerUserAppDataDirs/, 'CurUninstallStepChanged must stop service, unlock, back up, then clean data during usUninstall');
 });
 
 test('Inno Setup installer checks for Standard Windows user and guides finish page', () => {
@@ -375,4 +385,13 @@ test('publish-release.ps1 reads every rewritten file as UTF-8, never ANSI Get-Co
   // BOM and defaults to UTF-8.
   const ps1 = fs.readFileSync(path.join(ROOT_DIR, 'scripts', 'publish-release.ps1'), 'utf8');
   assert.doesNotMatch(ps1, /Get-Content \$\w+(\.\w+)? -Raw/, 'file reads that feed a rewrite must use [System.IO.File]::ReadAllText');
+});
+
+test('publish-local.js pre-checks target locks, runs verify-exe --pos-only, and uses createCustomerRelease', () => {
+  const localSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts', 'publish-local.js'), 'utf8');
+  const verifySrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts', 'verify-exe.js'), 'utf8');
+  assert.match(localSrc, /assertTargetsUnlocked\(\)/);
+  assert.match(localSrc, /verify-exe\.js'\),\s*'--pos-only'/);
+  assert.match(localSrc, /createCustomerRelease\(\)/);
+  assert.match(verifySrc, /process\.argv\.includes\('--pos-only'\)/);
 });

@@ -52,7 +52,7 @@ const isProgramFilesPath = dir => /(^|[\\/])program files( \(x86\))?([\\/]|$)/i.
 
 function resolveBaseDir(options = {}) {
   const { execDir, programData, localAppData } = options;
-  let base = execDir || ((process.execPath && !process.execPath.toLowerCase().endsWith('node.exe'))
+  let base = execDir || ((process.execPath && !/^node(?:\.exe)?$/i.test(path.basename(process.execPath)))
     ? path.dirname(process.execPath)
     : path.join(__dirname, '..'));
 
@@ -66,7 +66,13 @@ function resolveBaseDir(options = {}) {
   // spot (process alive, nothing listening, no console). Fall back to a
   // per-machine writable home instead of failing.
   if (isReleaseShaped(base) || !isDirWritable(base)) {
-    const fallback = path.join(localAppData || process.env.LOCALAPPDATA || os.tmpdir(), 'TechPartsPOS');
+    const platformFallback = process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support')
+      : (process.platform !== 'win32' ? path.join(os.homedir(), '.local', 'share') : '');
+    const fallback = path.join(
+      localAppData || process.env.LOCALAPPDATA || process.env.XDG_DATA_HOME || platformFallback || os.tmpdir(),
+      'TechPartsPOS'
+    );
     if (isDirWritable(fallback)) base = fallback;
   }
   return base;
@@ -242,9 +248,8 @@ function initDb(dbFilePath = DEFAULT_DB_PATH) {
       CREATE INDEX IF NOT EXISTS idx_returns_sale_id ON warranty_returns(sale_id);
       CREATE INDEX IF NOT EXISTS idx_returns_sale_item_id ON warranty_returns(sale_item_id);
       -- sale_items is looked up by sale_id everywhere (receipts, customer ledgers,
-      -- today's line-item split) and by inventory_id (stock history / deletes / low-stock).
+      -- today's line-item split); inventory_id index lives below as idx_sale_items_inv.
       CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id);
-      CREATE INDEX IF NOT EXISTS idx_sale_items_inv_id ON sale_items(inventory_id);
       -- Customer lookups (ledger, utang grouping) key on customer_name.
       CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_name);
       CREATE INDEX IF NOT EXISTS idx_credit_payments_customer ON credit_payments(customer_name);
@@ -483,6 +488,7 @@ function initDb(dbFilePath = DEFAULT_DB_PATH) {
     insertSetting.run('gcash_number', '0917-123-4567');
     insertSetting.run('gcash_qr_url', '');
     insertSetting.run('receipt_paper_width', '80mm');
+    insertSetting.run('print_mode', 'auto');
     insertSetting.run('receipt_template', 'standard');
     insertSetting.run('receipt_item_rows', 'auto');
     insertSetting.run('warranty_days', '7');
@@ -504,7 +510,11 @@ function initDb(dbFilePath = DEFAULT_DB_PATH) {
     db.exec('CREATE TABLE IF NOT EXISTS op_log (op_id TEXT PRIMARY KEY, entity_id INTEGER, created_at TEXT NOT NULL)');
 
     db.exec(`
+      DROP INDEX IF EXISTS idx_sale_items_inv_id;
       CREATE INDEX IF NOT EXISTS idx_sale_items_inv ON sale_items(inventory_id);
+      CREATE INDEX IF NOT EXISTS idx_returns_rep_inv ON warranty_returns(replacement_inventory_id) WHERE replacement_inventory_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_repairs_sale_id ON repairs(sale_id) WHERE sale_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_inventory_active_profile ON inventory(archived, profile);
       CREATE INDEX IF NOT EXISTS idx_op_log_created_at ON op_log(created_at);
       CREATE INDEX IF NOT EXISTS idx_cash_adj_created_at ON cash_adjustments(created_at);
       CREATE INDEX IF NOT EXISTS idx_cash_adj_source ON cash_adjustments(source_kind, source_id);
@@ -513,6 +523,7 @@ function initDb(dbFilePath = DEFAULT_DB_PATH) {
       CREATE INDEX IF NOT EXISTS idx_shifts_opened ON shifts(opened_at);
       CREATE INDEX IF NOT EXISTS idx_shifts_closed ON shifts(closed_at);
       CREATE INDEX IF NOT EXISTS idx_sales_open_credit ON sales(customer_name, id) WHERE voided = 0 AND credit_balance > 0;
+      CREATE INDEX IF NOT EXISTS idx_sales_voided ON sales(id) WHERE voided = 1;
     `);
 
     return db;

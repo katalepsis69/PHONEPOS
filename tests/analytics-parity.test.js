@@ -106,6 +106,39 @@ test('cloud top_products equals the workstation for the same dataset', async () 
     near(expectedB.units, cloudB.units, 'part B units (replacement decrements)');
     near(expectedB.revenue, cloudB.revenue, 'part B revenue');
     near(expectedB.profit, cloudB.profit, 'part B profit (carries the replacement cost)');
+
+    // Deleting a sold & received part tombstones its cascaded stock_movements
+    // while keeping its historical part sales in both workstation and cloud top_products.
+    const { createInventoryItem, deleteInventoryItem } = require('../src/inventory');
+    const partC = createInventoryItem(db, {
+      brand: 'Xiaomi', model_name: 'Deleted Part C', part_type: 'Battery',
+      cost_price: 100, price_retail: 500, price_technician: 400, stock_quantity: 5
+    });
+    createSale(db, {
+      customer_name: 'Parity Three', payment_method: 'cash',
+      items: [{ inventory_id: partC.id, item_type: 'part', quantity: 1, unit_price: 500 }],
+      amount_paid: 500
+    });
+    deleteInventoryItem(db, partC.id);
+    const movTombstones = db.prepare(
+      "SELECT COUNT(*) AS c FROM sync_outbox WHERE table_name = 'stock_movements' AND synced_at IS NULL AND payload LIKE '%\"_deleted\":true%'"
+    ).get().c;
+    assert.ok(movTombstones >= 1, 'deleting inventory tombstones cascaded stock_movements');
+
+    guard = 0;
+    while ((await drainOutbox(db)).synced > 0) {
+      if (++guard > 2000) throw new Error('the mirror never drained after delete');
+    }
+    const localAfter = getProductPerformance(db, '30d');
+    const localC = localAfter.products.find(p => String(p.item_name).includes('Deleted Part C'));
+    const localDash = getDashboardStats(db);
+    const resAfter = await fetch(`${running.base}/api/analytics?period=30d`, { headers: { cookie } });
+    assert.strictEqual(resAfter.status, 200);
+    const dataAfter = await resAfter.json();
+    const cloudC = (dataAfter.top_products || []).find(p => String(p.item_name).includes('Deleted Part C'));
+    assert.ok(localC && cloudC, 'deleted part remains in both workstation and cloud top_products');
+    near(localC.revenue, cloudC.revenue, 'deleted part revenue parity');
+    assert.strictEqual(Number(dataAfter.current.units_received), localDash.today_units_received, 'units_received agrees after movement tombstones');
   } finally {
     if (child) await stopCloud(child);
     try { db.close(); } catch (_) {}

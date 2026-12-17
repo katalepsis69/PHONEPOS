@@ -462,6 +462,24 @@ dbTest('a cloned machine-id row does not verify on foreign hardware', (db) => {
   assert.ok(!getMachineIds(db).includes('TP-WIN-DEAD-BEEF'), 'a legacy clone without the anchor is refused too');
 });
 
+dbTest('activateLicense and getLicenseStatus honor anchored workstation_machine_id', (db) => {
+  const { getWindowsMachineGuid } = require('../src/license');
+  const guid = getWindowsMachineGuid();
+  const persistedId = 'TP-WIN-ANCH-0001';
+  const set = (k, v) => db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)").run(k, v);
+  set('workstation_machine_id', persistedId);
+  if (guid) set('workstation_machine_guid', guid);
+
+  const key = sign({ machine_id: persistedId, plan_type: 'lifetime', customer_name: 'Anchored Seat' });
+  const activated = activateLicense(db, key, vendor.publicKey);
+  assert.strictEqual(activated.activated, true);
+  assert.strictEqual(activated.machine_id, persistedId);
+
+  const status = getLicenseStatus(db, vendor.publicKey);
+  assert.strictEqual(status.activated, true);
+  assert.strictEqual(status.customer_name, 'Anchored Seat');
+});
+
 test('extractLicenseKey extracts signed token from Messenger chat text and line-wrapped pastes', () => {
   const key = sign({ machine_id: getMachineId(), plan_type: 'lifetime', customer_name: 'Chat Paste Shop' });
   const chatMessage = `Hi boss! Here is your TechParts POS license key for Chat Paste Shop:\n\n${key}\n\nThank you for your purchase!`;

@@ -1,15 +1,17 @@
 # Code and System Audit Prompt (v10)
 
-[v10, 2026-11-16, supersedes v9 of 2026-11-12/14 (which superseded v8 through v3). THIS EDITION IS
-MEASURED ON 2026-11-16 at HEAD 81a31fe (branch main, 1 commit past tag v1.4 = f8bd979;
-origin/main pushes are an owner action):
-npm test reports 766 tests across 59 test files (765 pass + 1 skipped, the env-gated sync soak
-that skips by design without SYNC_SOAK=1; 0 fail, exit 0 in about 22 s; the rerun rule in GATES
-stands), and npm run build:css exits 0. Version is 1.4 across package.json:3, CURRENT_VERSION
-(src/updater.js:11), and MyAppVersion (installer/TechPartsPOS.iss:19). The working tree carries the
-uncommitted Low-End Optimization, Edge 92 Legacy Compatibility, Dashboard/Density, and 5-Feature
-Must-Have Bundle changes on top of 81a31fe (check `git status --short`).]
-LANDED v1.4 & CURRENT WORKSPACE CHANGES (first-look audit targets):
+[v10, refreshed 2026-12-12, supersedes v9 of 2026-11-12/14 (which superseded v8 through v3). THIS EDITION IS
+MEASURED ON 2026-12-12 at HEAD 7c25b90 (branch main, tag v1.6, 2 commits past tag v1.5 = c61f054;
+origin/main is synced at 7c25b90):
+npm test reports 828 tests across 61 test files (827 pass + 1 skipped, the env-gated sync soak
+that skips by design without SYNC_SOAK=1; 0 fail, exit 0 in about 23 s; the rerun rule in GATES
+stands), and npm run build:css exits 0 (~63 ms). Version is 1.6 across package.json:3, CURRENT_VERSION
+(src/updater.js:11), and MyAppVersion (installer/TechPartsPOS.iss:19). The working tree carries
+uncommitted pre-uninstall Desktop backup + Inno Setup/ACL cleanup, markup-setting removal,
+first-run store profile picker, importer/inventory refinements, session-gated post-login update
+prompt, local staging script updates, and Pass 2 remediation fixes (#74-#95 from
+docs/audit-2026-12-12.md) on top of 7c25b90 (check `git status --short`).]
+LANDED v1.5-v1.6 & CURRENT WORKSPACE CHANGES (first-look audit targets):
 1) Universal POS & Cloud Hardening (113ebc2): store profiles (phone_repair / general_retail /
    pc_components), fractional quantities, wholesale price tiers, cloud/workstation analytics
    parity suite (tests/analytics-parity.test.js), EN/TL copy expansion (public/js/i18n.js),
@@ -97,16 +99,34 @@ LANDED v1.4 & CURRENT WORKSPACE CHANGES (first-look audit targets):
    public/styles.css, tailwind.build.css, CHANGELOG.md, README.md, RELEASE_NOTES.md, the six
    pass prompts, plus tests/audit-regressions, barcode-scan, frontend-regressions, i18n,
    packaging-workflows, pos-repair-counter-ergonomics, updater-ui) whose contract surfaces
-   were grafted back after an external tool rewrote the release pipeline; it is unreviewed
-   by any audit and rides in every gate below. Suite 682 tests, 681 pass + 1 gated skip
-   after the batch.
+   whose contract surfaces were grafted back after an external tool rewrote the release pipeline;
+   it is unreviewed by any audit and rides in every gate below. Suite 682 tests, 681 pass + 1
+   gated skip after the batch.
+8) Releases v1.5 and v1.6 + current workspace batch (cd4a8f6..7c25b90 plus 32 dirty files and
+   scripts/publish-local.js, 2026-11-18..2026-12-12):
+   - v1.5 (c61f054): profile lanes (hybrid/phone/pc/grocery/retail/service), cloud lane parity
+     and business_type sync, service store profile, hard delete and bulk delete, receive-from-reorder,
+     Match sold quantities, Z-read handover slip on ESC/POS, profile-specific CSV templates, and
+     inline label printing (tests/profile-lanes.test.js). Audited in docs/audit-2026-11-27.md
+     (#70-#73 fixed).
+   - v1.6 (072f824, 7c25b90): smart template chooser (tests/template-chooser.test.js),
+     POST /api/system/uninstall and POST /api/system/reset-everything (tests/uninstall-and-delete.test.js),
+     inventory import UX and header alias fixes (tests/importer.test.js).
+   - UNCOMMITTED on top of 7c25b90: pre-uninstall safety database backup to Desktop
+     (getPreUninstallBackupDir in src/server.js, backup_path in backoffice.js) plus Inno Setup
+     and takeown/icacls uninstall cleanup; removal of default_retail_markup_pct /
+     default_wholesale_markup_pct and auto_price from settings, inventory, importer, and cloud
+     commands; first-run store profile picker (promptFirstRunStoreProfile in public/js/auth.js);
+     session-scoped post-login auto update modal (tp_update_prompted_*, #modal-update z-index 80
+     in public/styles.css); and fast local staging updates (publish.bat, scripts/publish-local.js,
+     scripts/build-artifacts.js), plus Pass 2 remediation fixes (#74-#95 in docs/audit-2026-12-12.md) and deep perf/bug hardening + R1/R2 refactors. Suite 828 tests, 827 pass + 1 gated skip across 61 files.
 
 GIT IS THE HISTORY NOW: 6834474 (2026-11-07) brought the full source tree under version
 control. git log, git diff, and git blame are primary history; git status is the
 interference detector (hazard (f) below survives on that point); never git --amend because
 the release pipeline commits mid-session.
-CLOUD TREE DUALITY: cloud/ and cloud-deploy/ both exist; as of 2026-11-13
-their server.js (1929 lines), public/app.js (2009 lines) and public/index.html (1613 lines)
+CLOUD TREE DUALITY: cloud/ and cloud-deploy/ both exist; as of 2026-12-12
+their server.js (2103 lines), public/app.js (2155 lines) and public/index.html (1671 lines)
 files are byte-identical and cloud/ additionally holds data/ (runtime state); re-verify at
 audit time. DEPLOY DIRECTION, measured 2026-11-05 and contradicting the folder names:
 scripts/deploy-cloud.js copies cloud/ INTO cloud-deploy/ and uploads the cloud/ copies to
@@ -169,7 +189,7 @@ OPERATING SCALE (judge every finding against THIS)
   pushes row snapshots out; the manager phone app logs in over the internet and watches
   Server-Sent Events for live updates. Treat every cloud route as internet-facing and
   every cloud finding as higher severity than its LAN equivalent.
-- Distribution is an Inno Setup 7 installer (dist/installer/TechPartsPOS-Setup-1.3.exe)
+- Distribution is an Inno Setup 7 installer (dist/installer/TechPartsPOS-Setup-1.6.exe)
   wrapping the Node SEA executable (release/customer/TechPartsPOS.exe; verified on disk
   2026-11-12, no portable .zip archive). GitHub Releases carry TechPartsPOS-Setup-<ver>.exe
   plus TechPartsPOS.exe and TechPartsPOS.exe.sha256 for in-app auto-updates. dist/ is the
@@ -179,23 +199,23 @@ If a problem cannot manifest at this scale, it belongs in "Future Scale Notes", 
 in the findings. Do not manufacture performance problems where they cannot occur.
 
 WHAT TO AUDIT (and what to skip)
-Audit: src/ (server.js 2536, printer.js 1003, updater.js 728, analytics.js 621,
-inventory.js 666, license.js 483, db.js 505, auth.js 398, sync.js 357, credits.js 310,
-sales.js 295, returns.js 235, settings.js 149, seed.js 133, reconcile.js 123,
-audit.js 112, repairs.js 167, expenses.js 87, shifts.js 86, names.js 43, money.js 35;
-9072 lines total across 21 files),
-public/ sources (js/ including views/ (backoffice.js 2456, inventory.js 1834, pos.js 1764,
-auth.js 2591, receipts.js 1064, main.js 1050, i18n.js 1059, ui.js 547, report.js 395,
-importer.js 154, theme.js 138, search.js 116, chart.js 93, state.js 77, api.js 58,
-cart-recovery.js 11, repairs.js 130, index.html 2772, report.html 483, styles.css 6092, report-sw.js,
+Audit: src/ (server.js 2677, printer.js 1043, updater.js 698, analytics.js 710,
+inventory.js 722, license.js 499, db.js 485, auth.js 350, sync.js 383, credits.js 315,
+sales.js 280, returns.js 233, settings.js 127, seed.js 133, reconcile.js 116,
+audit.js 150, repairs.js 156, expenses.js 80, shifts.js 81, names.js 39, money.js 34;
+9311 lines total across 21 files),
+public/ sources (js/ including views/ (backoffice.js 2774, inventory.js 2329, pos.js 1734,
+auth.js 2679, receipts.js 1237, main.js 993, i18n.js 1207, ui.js 554, report.js 364,
+importer.js 364, theme.js 122, search.js 114, chart.js 181, state.js 75, api.js 75,
+cart-recovery.js 15, repairs.js 134, index.html 2783, report.html 452, styles.css 6102, report-sw.js,
 the manifests; skip fonts/ and the generated tailwind.build.css), cloud-deploy/
-(server.js 1949, public/app.js 2010, public/index.html 1613, byte-identical to cloud/ at
-measurement time; the manager app), scripts/ (generate-license.js 421, set-pin.js 67,
-mirror-backups.js 70, build-artifacts.js 90, build-exe.js 123, build-common.js 193,
-build-license-exe.js 89, build-installer.js 60, verify-exe.js 275, release-customer.js 58,
-check-repair-ui.js 110, deploy-cloud.js 82, generate-changelog.js 669, publish-release.ps1
-684), installer/TechPartsPOS.iss (379 lines), tests/ (55 tracked *.test.js files plus
-helper.js and cloud-hardening-harness.js), and the docs:
+(server.js 2003, public/app.js 2155, public/index.html 1671, byte-identical to cloud/ at
+measurement time; the manager app), scripts/ (generate-license.js 375, set-pin.js 60,
+mirror-backups.js 70, build-artifacts.js 112, build-exe.js 106, build-common.js 174,
+build-license-exe.js 76, build-installer.js 54, verify-exe.js 253, release-customer.js 53,
+check-repair-ui.js 109, compat-css.js 94, deploy-cloud.js 95, generate-changelog.js 648,
+publish-local.js 132, publish-release.ps1 614), installer/TechPartsPOS.iss (433 lines),
+tests/ (61 tracked *.test.js files plus helper.js and cloud-hardening-harness.js), and the docs:
 README.md, RELEASE_NOTES.md, ARCHITECTURE.md,
 DATABASE_SCHEMA.md, API_REFERENCE.md, BUSINESS_LOGIC_AND_WORKFLOWS.md,
 SECURITY_AND_LICENSING.md, OPERATIONS_AND_DEPLOYMENT.md, README-DEV.md. REMEDIATION_PLAN.md
@@ -223,7 +243,8 @@ Where code and doc disagree, that is a finding.
 
 METHOD FOR SEEING WHAT CHANGED (git is the history since 2026-11-07)
 Primary tools: git log --oneline, git log --stat, git diff v1.0 (tags are now v1.0 =
-e875978, v1.1 = cf06069, v1.2 = 8f181f7, and v1.3 = 3d8dc46),
+e875978, v1.1 = cf06069, v1.2 = 8f181f7, v1.3 = 3d8dc46, v1.4 = cd4a8f6, v1.5 = c61f054,
+and v1.6 = 7c25b90),
 git blame for a line's history, git status as the interference detector. For changes
 older than 6834474 the snapshots are the secondary record:
 backups/code-pre-v6fixes-2026-10-15/ is the last FULL pre-git snapshot (use
@@ -451,9 +472,9 @@ that the implementation still matches, then move on)
   license surface (machine id, trial seal, anti-rollback) is NEW and unaudited, see below.
 
 GATES (recount and rerun at audit time; report the current numbers)
-- npm test (node --test tests/*.test.js). Measured 2026-11-16 at 81a31fe with uncommitted perf,
-  legacy-compat, and Must-Have work: 766 tests across 59 test files; 765 pass + 1 skipped
-  (the env-gated sync soak, skipped by design without SYNC_SOAK=1), 0 fail, about 22 s (tests/ui-fixes.test.js
+- npm test (node --test tests/*.test.js). Measured 2026-12-12 at 7c25b90 (v1.6) with uncommitted
+  working-tree updates + Pass 2 remediation (#74-#95) + perf/bug hardening: 828 tests across 61 test files; 827 pass + 1 skipped
+  (the env-gated sync soak, skipped by design without SYNC_SOAK=1), 0 fail, about 23 s (tests/ui-fixes.test.js
   normalizes CRLF line endings inside source()). The 11-05 history stands: one parallel run that
   day produced no output for over ten minutes and was killed; the immediate rerun was
   green, so a HANG is also a rerun, not a regression. The v6
@@ -1023,9 +1044,9 @@ AUDIT CATEGORIES (cover all ten; report per category)
    gitignored files is visible anywhere but a git tag.
 
 8. TEST QUALITY
-   766 tests across 59 test files (measured 2026-11-16 at 81a31fe with the uncommitted
-   Low-End Optimization, Edge 92 Compatibility, Table Density/Chart, Must-Have Bundle, and
-   Perf pass work; prior refreshes measured 682/57 at bbab7d4 and 670/55 at 3d8dc46), with mix of
+   828 tests across 61 test files (measured 2026-12-12 after Pass 2 remediation #74-#95 + perf/bug hardening on top of 7c25b90;
+   prior 7c25b90+WIP measured 803/61, c61f054 measured 787/60, 81a31fe 766/59, bbab7d4 682/57,
+   3d8dc46 670/55), with mix of
    behavioral, hybrid vm-slice, and static greps. Recount per file, keep the
    behavioral / hybrid / pure-static split as the useful axis, and name what each group can
    actually detect. Recent additions: tests/perf-optimizations.test.js,

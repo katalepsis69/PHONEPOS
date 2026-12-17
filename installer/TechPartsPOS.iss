@@ -16,7 +16,7 @@
 ; Rewritten by scripts/publish-release.ps1 on every release; keep it equal to
 ; package.json's version and src/updater.js's CURRENT_VERSION.
 #ifndef MyAppVersion
-#define MyAppVersion "1.6"
+#define MyAppVersion "1.7"
 #endif
 #define MyAppPublisher "TechParts"
 #define MyAppExeName "TechPartsPOS.exe"
@@ -38,8 +38,8 @@ DisableWelcomePage=no
 ; The exe carries its own icon; no extra files to ship.
 OutputDir=..\dist\installer
 OutputBaseFilename=TechPartsPOS-Setup-{#MyAppVersion}
-Compression=lzma2/max
-SolidCompression=yes
+Compression=lzma2/fast
+SolidCompression=no
 WizardStyle=modern
 ; Brand art is committed static assets; source vector lives in brand/mark.svg.
 SetupIconFile=TechPartsPOS.ico
@@ -58,17 +58,15 @@ VersionInfoOriginalFileName=TechPartsPOS-Setup-{#MyAppVersion}.exe
 ; Target: any Windows 10/11 x64 machine (Edge is preinstalled there).
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-; Do not uninstall shop data: the app stores it in {commonappdata}\TechPartsPOS
-; ({commonappdata}\TechPartsPOS\data\shop.db). It is never touched by the
-; uninstaller (only {app} files are removed).
+; Full uninstall removes app files, shop data, backups, runtime files, and per-user profiles.
 UninstallFilesDir={app}
 
 [Dirs]
-Name: "{commonappdata}\TechPartsPOS"; Flags: uninsneveruninstall
-Name: "{commonappdata}\TechPartsPOS\data"; Flags: uninsneveruninstall
-Name: "{commonappdata}\TechPartsPOS\backups"; Flags: uninsneveruninstall
-Name: "{commonappdata}\TechPartsPOS\updates"; Flags: uninsneveruninstall
-Name: "{commonappdata}\TechPartsPOS\runtime"; Flags: uninsneveruninstall
+Name: "{commonappdata}\TechPartsPOS"
+Name: "{commonappdata}\TechPartsPOS\data"
+Name: "{commonappdata}\TechPartsPOS\backups"
+Name: "{commonappdata}\TechPartsPOS\updates"
+Name: "{commonappdata}\TechPartsPOS\runtime"
 
 [Files]
 ; Ship the verified customer release exe (built by scripts/release-customer.js).
@@ -88,6 +86,7 @@ SetupAppTitle=TechParts POS Setup
 SetupWindowTitle=Setup - TechParts POS and Repair System
 UninstallAppTitle=Uninstall TechParts POS
 UninstallAppFullTitle=TechParts POS and Repair System Uninstall
+ConfirmUninstall=Are you sure you want to completely remove %1, including the background service, shop database, backups, and app data?%n%nA backup of your shop data will be saved to the Public Desktop (TechPartsPOS-Backup) before deletion.
 WelcomeLabel1=Welcome to TechParts POS
 WelcomeLabel2=This will install TechParts POS and Repair System {#MyAppVersion} on this computer.%n%nTechParts POS runs offline as a local background service and opens in your web browser. Your shop records stay on this computer.%n%nIt is recommended that you close all other applications before continuing.
 WizardLicense=License and Usage Terms
@@ -119,7 +118,13 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/End /TN ""TechPartsPOS-Server"""; 
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""TechPartsPOS-Server"" /F"; Flags: runhidden; RunOnceId: "DeleteServerTask"
 
 [UninstallDelete]
-; Never delete shop database or backups.
+Type: files; Name: "{app}\TechPartsPOS.exe.old"
+Type: files; Name: "{app}\TechPartsPOS.exe.tmp"
+Type: files; Name: "{app}\*.old"
+Type: files; Name: "{app}\*.tmp"
+Type: files; Name: "{app}\*.cmd"
+Type: files; Name: "{app}\*.log"
+Type: filesandordirs; Name: "{commonappdata}\TechPartsPOS"
 
 [Registry]
 ; Enforce Edge kiosk policies on the POS machine so OS account sync & first-run nag screens never trigger
@@ -295,10 +300,93 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall(): Boolean;
+procedure UnlockDataDirForUninstall();
+var
+  BaseDir: String;
+  ResultCode: Integer;
 begin
-  StopRunningServiceAndWait();
-  Result := True;
+  BaseDir := ExpandConstant('{commonappdata}\TechPartsPOS');
+  if not DirExists(BaseDir) then
+    Exit;
+
+  Exec(ExpandConstant('{sys}\takeown.exe'), '/F "' + BaseDir + '" /A /R /D Y', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + BaseDir + '" /grant "*S-1-5-32-544:(OI)(CI)F" /T /C', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\attrib.exe'), '-h -s -r "' + BaseDir + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\attrib.exe'), '-h -s -r "' + BaseDir + '\*" /S /D', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure BackupDataBeforeUninstall();
+var
+  DataDir: String;
+  BackupsDir: String;
+  DestRoot: String;
+  DestData: String;
+  DestBackups: String;
+  Stamp: String;
+  ResultCode: Integer;
+  HasDb: Boolean;
+  HasBackups: Boolean;
+  FindRec: TFindRec;
+begin
+  DataDir := ExpandConstant('{commonappdata}\TechPartsPOS\data');
+  BackupsDir := ExpandConstant('{commonappdata}\TechPartsPOS\backups');
+  HasDb := FileExists(DataDir + '\shop.db');
+  HasBackups := False;
+  if FindFirst(BackupsDir + '\*.db', FindRec) then
+  begin
+    HasBackups := True;
+    FindClose(FindRec);
+  end;
+  if (not HasDb) and (not HasBackups) then
+    Exit;
+
+  Stamp := GetDateTimeString('yyyymmdd-hhnnss', '-', '-');
+  DestRoot := ExpandConstant('{commondesktop}\TechPartsPOS-Backup\uninstall-') + Stamp;
+  DestData := DestRoot + '\data';
+  DestBackups := DestRoot + '\backups';
+
+  if HasDb then
+  begin
+    ForceDirectories(DestData);
+    Exec(ExpandConstant('{sys}\robocopy.exe'), '"' + DataDir + '" "' + DestData + '" /E /R:1 /W:1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if (ResultCode >= 8) or (not FileExists(DestData + '\shop.db')) then
+    begin
+      if not UninstallSilent() then
+        MsgBox('Could not back up shop data to ' + DestRoot + ' before uninstalling. Uninstall was stopped so no data was deleted.', mbError, MB_OK);
+      Abort;
+    end;
+  end;
+
+  if HasBackups then
+  begin
+    ForceDirectories(DestBackups);
+    Exec(ExpandConstant('{sys}\robocopy.exe'), '"' + BackupsDir + '" "' + DestBackups + '" /E /R:1 /W:1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode >= 8 then
+    begin
+      if not UninstallSilent() then
+        MsgBox('Could not back up existing backup files to ' + DestRoot + ' before uninstalling. Uninstall was stopped so no data was deleted.', mbError, MB_OK);
+      Abort;
+    end;
+  end;
+end;
+
+procedure DeletePerUserAppDataDirs();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{cmd}'), '/c for /d %U in ("%SystemDrive%\Users\*") do @if exist "%U\AppData\Local\TechPartsPOS" rmdir /s /q "%U\AppData\Local\TechPartsPOS"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{cmd}'), '/c if exist "%LOCALAPPDATA%\TechPartsPOS" rmdir /s /q "%LOCALAPPDATA%\TechPartsPOS"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    StopRunningServiceAndWait();
+    UnlockDataDirForUninstall();
+    BackupDataBeforeUninstall();
+    DeletePerUserAppDataDirs();
+  end;
 end;
 
 var

@@ -143,16 +143,18 @@ function getCustomerDetails(db, customerName) {
     s.returns = sReturns;
   }
 
-  // SQL-side totals avoid three full scans in JS; voided excluded there
-  const agg = db.prepare(`
-    SELECT
-      COALESCE(SUM(CASE WHEN voided=0 THEN total_amount ELSE 0 END),0) as purch,
-      COALESCE(SUM(CASE WHEN voided=0 THEN amount_paid - change_amount ELSE 0 END),0) as salesPaid,
-      COALESCE(SUM(CASE WHEN voided=0 THEN credit_balance ELSE 0 END),0) as bal,
-      COUNT(CASE WHEN voided=0 THEN 1 END) as cnt,
-      MAX(customer_phone) as phone
-    FROM sales WHERE ${fold('customer_name')} = ?
-  `).get(folded);
+  // Aggregate in one pass over the already-loaded allSales rows instead of
+  // issuing a second full-table scan with JS namefold() UDF callbacks.
+  let purchCents = 0, salesPaidCents = 0, balCents = 0, cnt = 0, phone = '';
+  for (const s of allSales) {
+    if (s.customer_phone && String(s.customer_phone) > phone) phone = String(s.customer_phone);
+    if (s.voided) continue;
+    cnt++;
+    purchCents += Math.round(Number(s.total_amount || 0) * 100);
+    salesPaidCents += Math.round((Number(s.amount_paid || 0) - Number(s.change_amount || 0)) * 100);
+    balCents += Math.round(Number(s.credit_balance || 0) * 100);
+  }
+  const agg = { purch: purchCents / 100, salesPaid: salesPaidCents / 100, bal: balCents / 100, cnt, phone };
   const totalSettlements = payments.reduce((s, p) => s + p.amount_paid, 0);
   const cashRefunded = returns.filter(r => r.return_type === 'cash_refund' && !r.sale_voided).reduce((s, r) => s + Number(r.refund_amount || 0), 0);
   // The newest profile row wins when history left a case-variant duplicate.
@@ -236,7 +238,7 @@ function settleCustomerCredit(db, {
       INSERT INTO credit_payments (customer_name, amount_paid, payment_method, payment_reference, notes, created_at, op_id)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    const payRes = stmt.run(cleanName, amount, payment_method, ref, (notes || '').trim().slice(0, 500), new Date().toISOString(), opId);
+    const payRes = stmt.run(cleanName, amount, payment_method, ref, String(notes ?? '').trim().slice(0, 500), new Date().toISOString(), opId);
     enqueueRow(db, 'credit_payments', Number(payRes.lastInsertRowid));
 
     // 2. Reduce open debts FIFO (oldest open sale first)
@@ -289,7 +291,7 @@ function setCustomerCreditLimit(db, customerName, creditLimit, notes = '', ctx =
         credit_limit = excluded.credit_limit,
         notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE customer_profiles.notes END,
         updated_at = CURRENT_TIMESTAMP
-    `).run(cleanName, limit, (notes || '').trim().slice(0, 500));
+    `).run(cleanName, limit, String(notes ?? '').trim().slice(0, 500));
     // Credit limits drive the manager app's utang view; the profile row rides
     // the same commit (notes never leave the shop, see sync.js).
     enqueueCustomerProfile(db, cleanName);

@@ -1,7 +1,12 @@
 // phone-repair-pos/src/printer.js
+// -Natsumi Scwartz
 // ESC/POS counter printing. Layout is pure and byte output is isolated so both
 // can be tested with no printer attached.
-const COLUMNS_BY_ROLL = { '58mm': 32, '80mm': 48 };
+const COLUMNS_BY_ROLL = { '58mm': 32, '76mm': 42, '80mm': 48, 'a5': 56, 'a4': 64 };
+const PAPER_FORMATS = Object.keys(COLUMNS_BY_ROLL);
+const PAPER_WIDTH_SETTINGS = ['auto', ...PAPER_FORMATS];
+const SHEET_FORMATS = new Set(['a5', 'a4']);
+const isPaperSheet = (w) => SHEET_FORMATS.has(w);
 
 function colsFor(paperWidth) {
   return COLUMNS_BY_ROLL[paperWidth] || COLUMNS_BY_ROLL['80mm'];
@@ -33,17 +38,18 @@ function localDate(value) {
 // Word-aware: a word that fits a line of its own is never split. Only a single
 // word wider than the roll is hard-broken, which is what the while loop is for.
 function wrap(value, cols) {
+  const maxCols = Math.max(1, Math.floor(Number(cols) || 1));
   const lines = [];
   let line = '';
   for (const word of plain(value).split(/\s+/).filter(Boolean)) {
-    if (line && `${line} ${word}`.length > cols) {
+    if (line && `${line} ${word}`.length > maxCols) {
       lines.push(line);
       line = '';
     }
     line = line ? `${line} ${word}` : word;
-    while (line.length > cols) {
-      lines.push(line.slice(0, cols));
-      line = line.slice(cols);
+    while (line.length > maxCols) {
+      lines.push(line.slice(0, maxCols));
+      line = line.slice(maxCols);
     }
   }
   if (line) lines.push(line);
@@ -242,11 +248,20 @@ function saleGridItemLines(billable, cols) {
   const out = ['QTY ITEM'.padEnd(cols - 10) + 'AMOUNT'.padStart(10)];
   billable.forEach((item, i) => {
     const right = money(item.total_price);
-    const nameBudget = cols - 3 - 1 - right.length - 1;
+    const qtyCol = String(item.quantity).padStart(2);
+    const prefixLen = qtyCol.length + 1;
+    const nameBudget = cols - prefixLen - right.length - 1;
     const name = `${item.item_type === 'labor' ? '[LABOR] ' : ''}${plain(item.item_name)}`;
-    out.push(row(`${String(item.quantity).padStart(2)} ${name.slice(0, nameBudget)}`, right, cols));
-    if (name.length > nameBudget) {
-      for (const cont of wrap(name.slice(nameBudget), nameBudget)) out.push(`   ${cont}`);
+    if (nameBudget < 4) {
+      for (const line of wrap(name, cols)) out.push(line);
+      out.push(row(qtyCol, right, cols));
+    } else {
+      out.push(row(`${qtyCol} ${name.slice(0, nameBudget)}`, right, cols));
+      if (name.length > nameBudget) {
+        const contWidth = Math.max(1, cols - prefixLen);
+        const pad = ' '.repeat(prefixLen);
+        for (const cont of wrap(name.slice(nameBudget), contWidth)) out.push(`${pad}${cont}`);
+      }
     }
     if (i < billable.length - 1) out.push('');
   });
@@ -820,16 +835,75 @@ const { spawn } = require('node:child_process');
 // interpolated into a command line or a script literal, which is what keeps a
 // Settings-supplied queue name from ever becoming code.
 const SEND_SCRIPT = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 # WritePrinter succeeds even with the printer unplugged, so an offline queue
 # used to answer ok with no paper and a drawer kick hours late. Refuse here and
-# let the route fall back to the browser. WorkOffline is not trustworthy for
-# every driver (documented residual, OPERATIONS 2.6); a missing PrintManagement
-# module must not break printing, so the probe is best-effort.
+# let the route fall back to the browser. Win32_Printer carries WorkOffline and
+# PrinterStatus (7 = Offline), whereas MSFT_Printer (Get-Printer) only has
+# PrinterStatus. Also check Spooler + PnP USB hardware presence so unplugged USB
+# thermal printers are caught even when Win32_Printer fails or sleeps.
 try {
-  $pp = Get-Printer -Name $env:TP_PRINTER -ErrorAction SilentlyContinue
-  if ($pp -and $pp.WorkOffline) {
+  $sp = Get-Service -Name Spooler -ErrorAction SilentlyContinue
+  $spoolerOk = ($null -eq $sp -or $sp.Status -eq 'Running')
+  $pp = Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $env:TP_PRINTER } | Select-Object -First 1
+  if ($pp -and (([int]$pp.PrinterState) -band 4) -ne 0) {
+    ConvertTo-Json -Compress -InputObject @{ ok = $false; offline = $true; error = 'the printer was removed in Windows (pending deletion); pick another printer in Settings' }
+    exit
+  }
+  if ($pp -and ($pp.WorkOffline -or $pp.PrinterStatus -eq 7 -or ($pp.DetectedErrorState -in @(4,6,7,8)))) {
     ConvertTo-Json -Compress -InputObject @{ ok = $false; offline = $true; error = 'the printer reports offline; power it on or reconnect it, then reprint' }
     exit
+  }
+  $portToCheck = if ($pp) { [string]$pp.PortName } else { '' }
+  if (-not $pp) {
+    $gp = Get-Printer -Name $env:TP_PRINTER -ErrorAction SilentlyContinue
+    if ($gp) {
+      if ("$($gp.PrinterStatus)" -match 'Offline') {
+        ConvertTo-Json -Compress -InputObject @{ ok = $false; offline = $true; error = 'the printer reports offline; power it on or reconnect it, then reprint' }
+        exit
+      }
+      if (-not $portToCheck) { $portToCheck = [string]$gp.PortName }
+    } else {
+      $regItem = Get-ItemProperty -LiteralPath ('HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\Printers\\' + $env:TP_PRINTER) -ErrorAction SilentlyContinue
+      if ($regItem) {
+        if (-not $spoolerOk) {
+          ConvertTo-Json -Compress -InputObject @{ ok = $false; offline = $true; error = 'the Windows Print Spooler service is stopped; start Print Spooler or use OS / Browser Driver' }
+          exit
+        }
+        $portToCheck = [string]$regItem.Port
+      }
+    }
+  }
+  if ($portToCheck -match '^(USB\\d+)$') {
+    $usbPort = $Matches[1]
+    $pnp = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='USB' OR PNPClass='Printer'" -ErrorAction SilentlyContinue)
+    $activeIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $alive = $false
+    foreach ($d in $pnp) {
+      if ($d.Status -ne 'OK' -or ($null -ne $d.Present -and $d.Present -eq $false) -or ($null -ne $d.ConfigManagerErrorCode -and $d.ConfigManagerErrorCode -ne 0)) { continue }
+      if ($d.DeviceID) {
+        [void]$activeIds.Add([string]$d.DeviceID)
+        if ($d.DeviceID -match ('(?:USBPRINT|USB)\\\\.*&' + [regex]::Escape($usbPort) + '$')) { $alive = $true }
+      }
+    }
+    $dcKeys = @(Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{28d78fad-5a12-11d1-ae5b-0000f803a8c2}' -ErrorAction SilentlyContinue)
+    if ($dcKeys.Count -gt 0 -and -not $alive) {
+      foreach ($k in $dcKeys) {
+        $dp = Get-ItemProperty ($k.PSPath + '\\#\\Device Parameters') -ErrorAction SilentlyContinue
+        if ($dp -and $null -ne $dp.'Port Number') {
+          $pName = ('USB{0:D3}' -f [int]$dp.'Port Number')
+          $devId = ($k.PSChildName -replace '^##\\?#','' -replace '#\\{28d78fad.*$','' -replace '#','\\')
+          if ($pName -eq $usbPort -and $activeIds.Contains($devId)) {
+            $alive = $true
+            break
+          }
+        }
+      }
+    }
+    if (($pnp.Count -gt 0 -or $dcKeys.Count -gt 0) -and -not $alive) {
+      ConvertTo-Json -Compress -InputObject @{ ok = $false; offline = $true; error = 'the USB printer is not connected; plug it in or power it on, then reprint' }
+      exit
+    }
   }
 } catch {}
 $sig = @'
@@ -854,11 +928,33 @@ public class W {
   public static extern bool ClosePrinter(IntPtr h);
 }
 '@
-Add-Type -TypeDefinition $sig
+$loaded = $false
+try {
+  $dll = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'techparts-rawprint-v1.dll')
+  if (Test-Path $dll) {
+    [void][Reflection.Assembly]::LoadFrom($dll)
+    $loaded = $true
+  } else {
+    $tmpDll = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('techparts-rawprint-v1-' + $PID + '.dll'))
+    Add-Type -TypeDefinition $sig -OutputAssembly $tmpDll
+    try { Move-Item -LiteralPath $tmpDll -Destination $dll -Force -ErrorAction SilentlyContinue } catch {}
+    if (Test-Path $dll) {
+      [void][Reflection.Assembly]::LoadFrom($dll)
+    } else {
+      [void][Reflection.Assembly]::LoadFrom($tmpDll)
+    }
+    $loaded = $true
+  }
+} catch {}
+if (-not $loaded) {
+  Add-Type -TypeDefinition $sig
+}
 $b = [Convert]::FromBase64String($env:TP_PAYLOAD)
 $h = [IntPtr]::Zero
 if (-not [W]::OpenPrinter($env:TP_PRINTER, [ref]$h, [IntPtr]::Zero)) {
-  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = 'the printer queue could not be opened' }
+  $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  $msg = if ($code) { "the printer queue could not be opened (Win32 error $code)" } else { 'the printer queue could not be opened' }
+  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = $msg }
   exit
 }
 $d = New-Object W+D
@@ -866,66 +962,188 @@ $d.n = $env:TP_DOC
 $d.f = [IntPtr]::Zero
 $d.t = 'RAW'
 if (-not [W]::StartDocPrinter($h, 1, [ref]$d)) {
+  $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
   [void][W]::ClosePrinter($h)
-  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = 'the print job could not be started' }
+  $msg = if ($code) { "the print job could not be started (Win32 error $code)" } else { 'the print job could not be started' }
+  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = $msg }
   exit
 }
-[void][W]::StartPagePrinter($h)
+if (-not [W]::StartPagePrinter($h)) {
+  $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  [void][W]::EndDocPrinter($h)
+  [void][W]::ClosePrinter($h)
+  $msg = if ($code) { "the print page could not be started (Win32 error $code)" } else { 'the print page could not be started' }
+  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = $msg }
+  exit
+}
 $w = 0
 $ok = [W]::WritePrinter($h, $b, $b.Length, [ref]$w)
+$writeCode = if (-not $ok) { [Runtime.InteropServices.Marshal]::GetLastWin32Error() } else { 0 }
 [void][W]::EndPagePrinter($h)
 [void][W]::EndDocPrinter($h)
 [void][W]::ClosePrinter($h)
 if ($ok -and $w -eq $b.Length) {
   ConvertTo-Json -Compress -InputObject @{ ok = $true }
 } else {
-  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = ('the printer took only ' + $w + ' of ' + $b.Length + ' bytes') }
+  $suffix = if ($writeCode) { " (Win32 error $writeCode)" } else { '' }
+  ConvertTo-Json -Compress -InputObject @{ ok = $false; error = ('the printer took only ' + $w + ' of ' + $b.Length + ' bytes' + $suffix) }
 }`;
 
 const LIST_SCRIPT = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$sp = Get-Service -Name Spooler -ErrorAction SilentlyContinue
+$spoolerRunning = ($null -ne $sp -and $sp.Status -eq 'Running')
+$pnpOk = $false
+$usbMapFound = $false
+$presentDeviceIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$presentUsbPorts = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$presentComPorts = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 try {
-  Get-CimInstance Win32_Printer |
-    Select-Object Name,PortName,DriverName,Default,WorkOffline |
-    ConvertTo-Json -Compress
-} catch {
+  $pnp = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='USB' OR PNPClass='Printer' OR PNPClass='Ports'" -ErrorAction Stop)
+  $pnpOk = $true
+  foreach ($d in $pnp) {
+    if ($d.Status -ne 'OK' -or ($null -ne $d.Present -and $d.Present -eq $false) -or ($null -ne $d.ConfigManagerErrorCode -and $d.ConfigManagerErrorCode -ne 0)) { continue }
+    if ($d.DeviceID) {
+      [void]$presentDeviceIds.Add([string]$d.DeviceID)
+      if ($d.DeviceID -match '(?:USBPRINT|USB)\\\\.*&(USB\\d+)$') { [void]$presentUsbPorts.Add($Matches[1]) }
+    }
+    if ($d.PNPClass -eq 'Ports' -and $d.Name -match '\\((COM\\d+)\\)') { [void]$presentComPorts.Add($Matches[1]) }
+  }
+} catch {}
+try {
+  $dc = @(Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{28d78fad-5a12-11d1-ae5b-0000f803a8c2}' -ErrorAction SilentlyContinue)
+  if ($dc.Count -gt 0) {
+    $usbMapFound = $true
+    foreach ($k in $dc) {
+      $dp = Get-ItemProperty ($k.PSPath + '\\#\\Device Parameters') -ErrorAction SilentlyContinue
+      if ($dp -and $null -ne $dp.'Port Number') {
+        $devId = ($k.PSChildName -replace '^##\\?#','' -replace '#\\{28d78fad.*$','' -replace '#','\\')
+        if ($presentDeviceIds.Contains($devId)) {
+          [void]$presentUsbPorts.Add(('USB{0:D3}' -f [int]$dp.'Port Number'))
+        }
+      }
+    }
+  }
+} catch {}
+try {
+  foreach ($cn in [System.IO.Ports.SerialPort]::GetPortNames()) { [void]$presentComPorts.Add($cn) }
+} catch {}
+
+$rawRows = $null
+try {
+  if ($spoolerRunning) {
+    $rawRows = @(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { (([int]$_.PrinterState) -band 4) -eq 0 } | ForEach-Object {
+      [PSCustomObject]@{
+        Name = [string]$_.Name
+        PortName = [string]$_.PortName
+        DriverName = [string]$_.DriverName
+        Default = ($_.Default -eq $true)
+        WmiOffline = ($_.WorkOffline -eq $true -or $_.PrinterStatus -eq 7 -or $_.ExtendedPrinterStatus -eq 7 -or ($_.DetectedErrorState -in @(4,6,7,8)))
+        ErrorState = [int]$_.DetectedErrorState
+        RegStatus = 0
+      }
+    })
+  }
+} catch { $rawRows = $null }
+
+if ($null -eq $rawRows) {
   try {
+    $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\Printers'
+    $devPath = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'
     $w = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows' -ErrorAction SilentlyContinue
     $def = if ($w -and $w.Device) { ($w.Device -split ',')[0] } else { '' }
-    $reg = Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\Printers' -ErrorAction SilentlyContinue
-    if ($reg) {
-      $list = @($reg | ForEach-Object {
+    $reg = @(Get-ChildItem $regPath -ErrorAction SilentlyContinue)
+    if ($reg.Count -gt 0) {
+      $rawRows = @($reg | ForEach-Object {
         $p = Get-ItemProperty $_.PSPath
+        $rs = if ($null -ne $p.Status) { [int64]$p.Status } else { [int64]0 }
         [PSCustomObject]@{
           Name = [string]$p.Name
           PortName = [string]$p.Port
           DriverName = [string]$p.'Printer Driver'
           Default = ([string]$p.Name -eq $def)
-          WorkOffline = $false
+          WmiOffline = (($rs -band 0x40000000) -ne 0)
+          ErrorState = 0
+          RegStatus = $rs
         }
       })
-      $list | ConvertTo-Json -Compress
     } else {
-      $devs = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices' -ErrorAction SilentlyContinue
+      $devs = Get-ItemProperty $devPath -ErrorAction SilentlyContinue
       if ($devs) {
         $names = $devs.psobject.properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { $_.Name }
-        $list = @($names | ForEach-Object {
+        $rawRows = @($names | ForEach-Object {
           [PSCustomObject]@{
             Name = [string]$_
             PortName = ''
             DriverName = ''
             Default = ([string]$_ -eq $def)
-            WorkOffline = $false
+            WmiOffline = $false
+            ErrorState = 0
+            RegStatus = 0
           }
         })
-        if ($list.Count -gt 0) { $list | ConvertTo-Json -Compress } else { '[]' }
-      } else {
-        'the print queue lookup failed'
+      } elseif ((Test-Path $regPath) -or (Test-Path $devPath)) {
+        $rawRows = @()
       }
     }
-  } catch {
-    'the print queue lookup failed'
+  } catch { $rawRows = $null }
+}
+
+if ($null -eq $rawRows) {
+  'the print queue lookup failed'
+  exit
+}
+if ($rawRows.Count -eq 0) {
+  '[]'
+  exit
+}
+
+$virtualRe = '^(?:PORTPROMPT|FILE|NUL|SHRFAX):'
+$virtualNameRe = 'microsoft print to pdf|microsoft xps|onenote|fax|pdfcreator|foxit|adobe pdf|cutepdf|pdf24|bullzip|dopdf|send to|save as pdf'
+$out = @($rawRows | ForEach-Object {
+  $name = [string]$_.Name
+  $port = [string]$_.PortName
+  $driver = [string]$_.DriverName
+  $isVirtual = ($port -match $virtualRe) -or ($name -match $virtualNameRe) -or ($driver -match $virtualNameRe)
+  $offline = $false
+  $reason = ''
+  if ($_.WmiOffline) {
+    $offline = $true
+    if ($_.ErrorState -eq 4) { $reason = 'Out of paper' }
+    elseif ($_.ErrorState -eq 6) { $reason = 'Cover open' }
+    elseif ($_.ErrorState -eq 7) { $reason = 'Paper jam' }
+    else { $reason = 'Printer offline' }
   }
-}`;
+  if (-not $isVirtual) {
+    if ($port -match '^(USB\\d+)$') {
+      $u = $Matches[1]
+      if ($pnpOk -and ($usbMapFound -or $presentUsbPorts.Count -gt 0) -and (-not $presentUsbPorts.Contains($u))) {
+        $offline = $true
+        if (-not $reason) { $reason = 'USB printer not connected' }
+      }
+    } elseif ($port -match '^(COM\\d+):?$') {
+      $c = $Matches[1]
+      if (($pnpOk -or $presentComPorts.Count -gt 0) -and (-not $presentComPorts.Contains($c))) {
+        $offline = $true
+        if (-not $reason) { $reason = "Serial port $c not connected" }
+      }
+    }
+  }
+  if (-not $spoolerRunning) {
+    $offline = $true
+    $reason = if ($reason -match 'not connected') { 'Not connected (Spooler stopped)' } else { 'Print Spooler stopped' }
+  }
+  [PSCustomObject]@{
+    Name = $name
+    PortName = $port
+    DriverName = $driver
+    Default = ($_.Default -eq $true)
+    WorkOffline = $offline
+    OfflineReason = $reason
+    SpoolerRunning = $spoolerRunning
+  }
+})
+$out | ConvertTo-Json -Compress`;
 
 // Windows PowerShell 5.1 runs `-Command -` stdin one statement at a time, so a
 // script with a multi-line try or if block arrives in pieces and does nothing at
@@ -1010,6 +1228,9 @@ function runCommand(command, args, env, timeoutMs = POWER_SHELL_TIMEOUT_MS) {
 }
 
 function runPowerShell(script, env) {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ out: '', error: 'native Windows print spooler is unavailable on this OS' });
+  }
   return runCommand('powershell.exe', powerShellArgs(script), env, POWER_SHELL_TIMEOUT_MS);
 }
 
@@ -1048,21 +1269,27 @@ function parsePrinters(stdout) {
   if (!raw) return [];
   let parsed;
   try { parsed = JSON.parse(raw); } catch { return []; }
-  return (Array.isArray(parsed) ? parsed : [parsed]).map((p) => ({
-    name: String(p.Name ?? ''),
-    port: String(p.PortName ?? ''),
-    driver: String(p.DriverName ?? ''),
-    isDefault: p.Default === true,
-    offline: p.WorkOffline === true,
-  })).filter((p) => p.name);
+  return (Array.isArray(parsed) ? parsed : [parsed])
+    .filter((p) => p && typeof p === 'object')
+    .map((p) => ({
+      name: String(p.Name ?? ''),
+      port: String(p.PortName ?? ''),
+      driver: String(p.DriverName ?? ''),
+      isDefault: p.Default === true,
+      offline: p.WorkOffline === true,
+    }))
+    .filter((p) => p.name);
 }
 
 function defaultPrinter(rows) {
-  // An offline queue is a dead one: a send that reaches it can come back ok:true
-  // while nothing prints, so the Windows default is only preferred while it is
-  // online. Order: online default, then any online queue, then the offline
-  // default as a last resort so the picker still names the queue to fix.
-  return (rows.find((r) => r.isDefault && !r.offline)
+  // Never let an always-ready virtual queue (OneNote, Print to PDF, Fax)
+  // shadow an unplugged physical Windows default (e.g. POS-58), while still
+  // preferring an online physical queue over an offline one.
+  const phys = rows.filter((r) => classifyPrinter(r).kind !== 'virtual');
+  return (phys.find((r) => r.isDefault && !r.offline)
+    || phys.find((r) => !r.offline)
+    || phys.find((r) => r.isDefault)
+    || rows.find((r) => r.isDefault && !r.offline)
     || rows.find((r) => !r.offline)
     || rows.find((r) => r.isDefault)
     || {}).name || null;
@@ -1075,8 +1302,10 @@ function defaultPrinter(rows) {
 // of reporting "no printers" for a broken spooler.
 function parsePrinterLookup(stdout, transportError) {
   if (transportError) return { printers: [], error: String(transportError) };
-  const printers = parsePrinters(stdout);
-  if (!printers.length && String(stdout).trim()) {
+  const raw = String(stdout).trim();
+  if (!raw || raw === '[]') return { printers: [], error: null };
+  const printers = parsePrinters(raw);
+  if (!printers.length) {
     return { printers, error: 'the print queue list could not be read' };
   }
   return { printers, error: null };
@@ -1097,9 +1326,140 @@ async function sendRaw(printerName, bytes) {
   return parseSendResult(out);
 }
 
-async function listPrinters() {
-  const { out, error } = await runPowerShell(LIST_SCRIPT, {});
-  return parsePrinterLookup(out, error);
+const VIRTUAL_PRINTER_RE = /microsoft print to pdf|microsoft xps|onenote|fax|pdfcreator|foxit|adobe pdf|cutepdf|pdf24|bullzip|dopdf|send to|save as pdf/i;
+const VIRTUAL_PORT_RE = /^(?:portprompt|file|nul|shrfax|pdf):/i;
+const THERMAL_PRINTER_RE = /thermal|pos-?\d|pos\s*printer|xp-?\d|xprinter|epson\s*tm|tm-t|tm-m|tm-u|star\s*tsp|star\s*mc-?print|bixolon|rongta|gprinter|munbyn|niimbot|zywell|hprt|sewoo|citizen\s*ct|sunmi|elgin|bematech|goojprt|peripage|phomemo|zjiang|zj-?\d|hoin|netum|bisofice|milestone|58mm|80mm|76mm|receipt|esc\/?pos|generic\s*\/\s*text/i;
+const DESKTOP_PRINTER_RE = /\b(hp|hewlett|laserjet|deskjet|officejet|envy|smart\s*tank|neverstop|canon|pixma|imageclass|maxify|selphy|epson\s*(?:l\d|m\d|et-|ecotank|workforce|expression|stylus|surecolor)|brother|hl-|mfc-|dcp-|samsung|xerox|ricoh|kyocera|konica|lexmark|oki|pantum|fuji|sharp|toshiba|inkjet|laser|pcl|postscript|xpsdrv|ipp\s*class)\b/i;
+
+function classifyPrinter(p = {}) {
+  const name = String(p.name ?? p.Name ?? '');
+  const driver = String(p.driver ?? p.DriverName ?? '');
+  const port = String(p.port ?? p.PortName ?? '');
+  const offline = Boolean(p.offline ?? p.WorkOffline);
+  const spoolerRunning = p.spoolerRunning !== false && p.SpoolerRunning !== false;
+  const rawReason = String(p.offlineReason ?? p.OfflineReason ?? '').trim();
+  const isKnownDesktop = DESKTOP_PRINTER_RE.test(name) || DESKTOP_PRINTER_RE.test(driver);
+  let kind = 'standard';
+  let kindLabel = 'Desktop / Standard';
+  if (VIRTUAL_PRINTER_RE.test(name) || VIRTUAL_PRINTER_RE.test(driver) || VIRTUAL_PORT_RE.test(port)) {
+    kind = 'virtual';
+    kindLabel = 'Virtual / PDF';
+  } else if (THERMAL_PRINTER_RE.test(name) || THERMAL_PRINTER_RE.test(driver)) {
+    kind = 'thermal';
+    kindLabel = 'Thermal / ESC-POS';
+  }
+  const spec = `${name} ${driver}`;
+  let suggestedWidth = '80mm';
+  if (kind === 'virtual' || (kind === 'standard' && isKnownDesktop)) {
+    suggestedWidth = 'a4';
+  } else if (/\b58\b|58mm|pos-?58|xp-?58|zj-?58/i.test(spec)) {
+    suggestedWidth = '58mm';
+  } else if (/\b76\b|76mm|tm-u/i.test(spec)) {
+    suggestedWidth = '76mm';
+  }
+  const recommendedMode = kind === 'thermal'
+    ? 'escpos'
+    : (kind === 'virtual' || isKnownDesktop ? 'browser' : 'escpos');
+  const offlineReason = offline ? (rawReason || 'Not connected') : '';
+  return {
+    kind,
+    kindLabel,
+    supportsRaw: kind === 'thermal',
+    recommendedMode,
+    suggestedWidth,
+    available: !offline,
+    connected: !offline,
+    spoolerRunning,
+    offlineReason,
+    statusLabel: offline ? offlineReason : (kind === 'virtual' ? 'Ready' : 'Connected'),
+  };
 }
 
-module.exports = { colsFor, plain, localStamp, localDate, wrap, nameLines, row, labelled, rule, ruler, encode, DRAWER_KICK, renderTestSlip, renderSaleSlip, renderSettlementSlip, renderClaimStubSlip, renderPickupReadySlip, renderZReadSlip, calculateWarrantyExpiry, warrantyDays, money, isAmountRefusal, DEVICE_LINE_PREFIX, buildSendJob, parseSendResult, parsePrinters, parsePrinterLookup, defaultPrinter, runCommand, POWER_SHELL_TIMEOUT_MS, sendRaw, listPrinters };
+function resolvePaperWidth(settingWidth, printerInfo = null) {
+  const norm = String(settingWidth || '').trim().toLowerCase();
+  if (PAPER_FORMATS.includes(norm)) return norm;
+  if (norm === 'auto' && printerInfo) {
+    return classifyPrinter(typeof printerInfo === 'string' ? { name: printerInfo } : printerInfo).suggestedWidth;
+  }
+  return '80mm';
+}
+
+function resolvePrintMode(settingMode, effectiveWidth, printerInfo = null) {
+  const mode = String(settingMode || 'auto').trim().toLowerCase();
+  if (mode === 'escpos') return 'escpos';
+  if (mode === 'browser') return 'browser';
+  if (isPaperSheet(effectiveWidth)) return 'browser';
+  if (printerInfo) {
+    const info = classifyPrinter(typeof printerInfo === 'string' ? { name: printerInfo } : printerInfo);
+    if (info.kind === 'thermal') return 'escpos';
+    if (info.kind === 'virtual' || info.recommendedMode === 'browser') return 'browser';
+  }
+  return 'escpos';
+}
+
+function parsePrinterMeta(stdout) {
+  const raw = String(stdout || '').trim();
+  const empty = { spoolerRunning: true, byName: {} };
+  if (!raw || raw === '[]') return empty;
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return empty; }
+  const rows = (Array.isArray(parsed) ? parsed : [parsed]).filter((p) => p && typeof p === 'object');
+  let spoolerRunning = true;
+  const byName = {};
+  for (const p of rows) {
+    const name = String(p.Name ?? '');
+    if (!name) continue;
+    const sp = p.SpoolerRunning !== false;
+    if (!sp) spoolerRunning = false;
+    byName[name] = {
+      offlineReason: String(p.OfflineReason ?? '').trim(),
+      spoolerRunning: sp,
+    };
+  }
+  return { spoolerRunning, byName };
+}
+
+function parseCupsPrinters(stdout) {
+  const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let defName = '';
+  const rows = [];
+  for (const line of lines) {
+    const defMatch = line.match(/^system default destination:\s*(.+)$/i);
+    if (defMatch) {
+      defName = defMatch[1].trim();
+      continue;
+    }
+    const pMatch = line.match(/^printer\s+(\S+)\s+(.+)$/i);
+    if (pMatch) {
+      const name = pMatch[1];
+      const state = pMatch[2];
+      const offline = /\b(disabled|offline|paused)\b/i.test(state);
+      rows.push({ name, port: 'CUPS', driver: 'CUPS', isDefault: false, offline });
+    }
+  }
+  if (defName) {
+    for (const r of rows) {
+      if (r.name === defName) r.isDefault = true;
+    }
+  }
+  return rows;
+}
+
+let listInFlight = null;
+async function listPrinters() {
+  if (listInFlight) return listInFlight;
+  const run = async () => {
+    if (process.platform !== 'win32') {
+      const { out } = await runCommand('lpstat', ['-p', '-d'], {}, POWER_SHELL_TIMEOUT_MS);
+      return { printers: parseCupsPrinters(out), error: null, spoolerRunning: true, metaByName: {} };
+    }
+    const { out, error } = await runPowerShell(LIST_SCRIPT, {});
+    const lookup = parsePrinterLookup(out, error);
+    const meta = parsePrinterMeta(out);
+    return { ...lookup, spoolerRunning: meta.spoolerRunning, metaByName: meta.byName };
+  };
+  listInFlight = run().finally(() => { listInFlight = null; });
+  return listInFlight;
+}
+
+module.exports = { colsFor, PAPER_FORMATS, PAPER_WIDTH_SETTINGS, SHEET_FORMATS, isPaperSheet, classifyPrinter, resolvePaperWidth, resolvePrintMode, parsePrinterMeta, parseCupsPrinters, plain, localStamp, localDate, wrap, nameLines, row, labelled, rule, ruler, encode, DRAWER_KICK, renderTestSlip, renderSaleSlip, renderSettlementSlip, renderClaimStubSlip, renderPickupReadySlip, renderZReadSlip, calculateWarrantyExpiry, warrantyDays, money, isAmountRefusal, DEVICE_LINE_PREFIX, buildSendJob, parseSendResult, parsePrinters, parsePrinterLookup, defaultPrinter, runCommand, POWER_SHELL_TIMEOUT_MS, sendRaw, listPrinters };

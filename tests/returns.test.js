@@ -545,3 +545,21 @@ dbTest('fractional warranty return splits partial decimal quantities accurately'
     quantity: 0.05, return_type: 'cash_refund'
   }), /already returned 0\.5 of 0\.5/);
 });
+
+dbTest('createWarrantyReturn coerces non-string technician_notes and null return_reason safely', (db) => {
+  const part = createInventoryItem(db, {
+    brand: 'Xiaomi', model_name: 'Note 11', part_type: 'Battery',
+    price_retail: 600, stock_quantity: 5
+  });
+  const sale = createSale(db, {
+    customer_name: 'Coerce User', payment_method: 'cash',
+    items: [{ inventory_id: part.id, quantity: 1 }], amount_paid: 600
+  });
+  const rma = createWarrantyReturn(db, {
+    sale_id: sale.id, sale_item_id: sale.items[0].id,
+    quantity: 1, return_type: 'cash_refund',
+    return_reason: null, technician_notes: 12345, refund_amount: 600
+  });
+  assert.strictEqual(rma.return_reason, 'other');
+  assert.strictEqual(rma.technician_notes, '12345');
+});

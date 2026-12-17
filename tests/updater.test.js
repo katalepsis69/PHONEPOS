@@ -721,6 +721,7 @@ test('updater: the retry ladder runs past two attempts when the seam raises maxA
 
 test('updater: applyUpdate with serviceMode: true writes apply_update.cmd with schtasks and uses service staging dir when stagingDir hook is unset', async () => {
   const serviceStaging = path.join(getBaseDir(), 'updates');
+  const hadServiceStaging = fs.existsSync(serviceStaging);
   const bytes = Buffer.alloc(1024 * 1024 + 20, 0x5a);
   const digest = crypto.createHash('sha256').update(bytes).digest('hex');
   const fetchImpl = async (url) => {
@@ -745,6 +746,9 @@ test('updater: applyUpdate with serviceMode: true writes apply_update.cmd with s
     try { fs.rmSync(path.join(serviceStaging, 'apply_update.cmd'), { force: true }); } catch (_) {}
     try { fs.rmSync(path.join(serviceStaging, 'TechPartsPOS_update.handoff.log'), { force: true }); } catch (_) {}
     try { fs.rmSync(path.join(serviceStaging, 'oldsize.txt'), { force: true }); } catch (_) {}
+    if (!hadServiceStaging) {
+      try { fs.rmSync(serviceStaging, { recursive: true, force: true }); } catch (_) {}
+    }
   }
 });
 

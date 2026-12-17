@@ -928,7 +928,7 @@ test('the print route resolves sendRaw off the module, never a binding captured 
 // answers 400; detached, this is exactly the request that would feed the
 // counter's roll -- which is why the belt is checked once more, in the same
 // request path, before the live name is ever used.
-const { listPrinters } = require('../src/printer');
+const { listPrinters, classifyPrinter } = require('../src/printer');
 
 const writeQueueName = (db, name) =>
   db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)').run('printer_name', name);
@@ -966,7 +966,7 @@ serverTest('the harness belt stops a send aimed at a live queue', async (baseUrl
   // printers at all has nothing live to aim at, and the pre-flight above already
   // proved the belt fires.
   const { printers } = await listPrinters();
-  const live = defaultPrinter(printers);
+  const live = defaultPrinter(printers.filter((p) => classifyPrinter(p).recommendedMode === 'escpos'));
   if (!live) return;
   assert.notEqual(live, SENTINEL_PRINTER_NAME, 'the enumeration handed back the seed queue');
   const aimed = await refusal(live);
@@ -1248,7 +1248,7 @@ serverTest('a settlement print reaches the transport and is stopped by both belt
   // A queue this machine really has: the harness refuses before PowerShell
   // starts, so the route answers 400 and no byte is written anywhere.
   const { printers } = await listPrinters();
-  const live = defaultPrinter(printers);
+  const live = defaultPrinter(printers.filter((p) => classifyPrinter(p).recommendedMode === 'escpos'));
   if (!live) return;
   assert.notEqual(live, SENTINEL_PRINTER_NAME);
   const aimed = await post(live);
@@ -2064,4 +2064,269 @@ serverTest('POST /api/print refuses non-test paper while the shop identity is th
   const testSlip = await printPost(baseUrl, auth, { kind: 'test' });
   assert.equal(testSlip.status, 200, 'the deliberate test slip stays exempt');
   assert.equal((await testSlip.json()).fallback, true);
+});
+
+test('printing hardening: parsePrinters null-safe, empty [], wrap(<=0), fractional grid 58mm, and script checks', () => {
+  const { parsePrinters, parsePrinterLookup, wrap, renderSaleSlip, colsFor } = require('../src/printer');
+  assert.deepEqual(parsePrinters('null'), []);
+  assert.deepEqual(parsePrinters('[null, {"Name":"POS-58"}]').map(p => p.name), ['POS-58']);
+  assert.deepEqual(parsePrinterLookup('[]', null), { printers: [], error: null });
+  assert.deepEqual(wrap('abc', 0), ['a', 'b', 'c']);
+  assert.deepEqual(wrap('abc', -5), ['a', 'b', 'c']);
+
+  const grid58 = renderSaleSlip({
+    ...sampleSale,
+    items: [
+      { item_type: 'part', item_name: 'Thermal Paste Tube 5g Extra Long Label', quantity: 0.25, unit_price: 1200, total_price: 123456789.12 },
+    ],
+    subtotal: 123456789.12,
+    total_amount: 123456789.12,
+    amount_paid: 123456789.12,
+  }, { ...nastySettings, receipt_template: 'grid', receipt_paper_width: '58mm' });
+  const cols58 = colsFor('58mm');
+  for (const line of grid58) {
+    const budget = line.wide ? Math.floor(cols58 / 2) : cols58;
+    assert.ok(line.text.length <= budget, `58mm grid line over ${budget}: ${line.text}`);
+  }
+  const gridText = grid58.map(l => l.text).join('\n');
+  assert.match(gridText, /0\.25 Thermal Pas P123,456,789\.12/);
+  assert.match(gridText, /\n     te Tube 5g Extra Long Label/);
+
+  // Extreme amount where nameBudget < 4 wraps item name above and qty/amount below
+  const tight58 = renderSaleSlip({
+    ...sampleSale,
+    items: [
+      { item_type: 'part', item_name: 'OLED Screen', quantity: 100000, unit_price: 9999, total_price: 999999999999999.99 },
+    ],
+  }, { ...nastySettings, receipt_template: 'grid', receipt_paper_width: '58mm' });
+  for (const line of tight58) {
+    const budget = line.wide ? Math.floor(cols58 / 2) : cols58;
+    assert.ok(line.text.length <= budget, `58mm tight grid line over ${budget}: ${line.text}`);
+  }
+  assert.match(tight58.map(l => l.text).join('\n'), /OLED Screen/);
+
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'printer.js'), 'utf8');
+  const sendScript = src.slice(src.indexOf('const SEND_SCRIPT'), src.indexOf('const LIST_SCRIPT'));
+  const listScript = src.slice(src.indexOf('const LIST_SCRIPT'), src.indexOf('function powerShellArgs'));
+  assert.match(sendScript, /OutputEncoding = \[System\.Text\.Encoding\]::UTF8/);
+  assert.match(listScript, /OutputEncoding = \[System\.Text\.Encoding\]::UTF8/);
+  assert.match(sendScript, /Win32_Printer/);
+  assert.match(sendScript, /techparts-rawprint-v1\.dll/);
+  assert.match(sendScript, /StartPagePrinter/);
+  assert.match(sendScript, /GetLastWin32Error/);
+});
+
+serverTest('POST /api/print kind=test honors paper_width and printer_name overrides without mutating settings', async (baseUrl, db, auth) => {
+  const authed = await ensurePinChanged(baseUrl, auth);
+  const printer = require('../src/printer');
+  const originalSend = printer.sendRaw;
+  let capturedTarget = null;
+  let capturedBytes = null;
+  printer.sendRaw = async (target, bytes) => {
+    capturedTarget = target;
+    capturedBytes = bytes;
+    return { ok: true };
+  };
+  try {
+    const res = await printPost(baseUrl, authed, { kind: 'test', paper_width: '58mm', printer_name: 'Override-Queue' });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(capturedTarget, 'Override-Queue');
+    assert.ok(capturedBytes.toString('ascii').includes('-'.repeat(32)));
+    assert.ok(!capturedBytes.toString('ascii').includes('-'.repeat(48)));
+    assert.equal(storedPrinterName(db), SENTINEL_PRINTER_NAME, 'test override must not mutate stored printer_name');
+  } finally {
+    printer.sendRaw = originalSend;
+  }
+});
+
+test('universal printing: classifyPrinter, parseCupsPrinters, 76mm/A5/A4 column budgets', () => {
+  const { classifyPrinter, parseCupsPrinters, colsFor, PAPER_FORMATS, isPaperSheet, renderSaleSlip } = require('../src/printer');
+  assert.deepEqual(PAPER_FORMATS, ['58mm', '76mm', '80mm', 'a5', 'a4']);
+  assert.equal(colsFor('76mm'), 42);
+  assert.equal(colsFor('a5'), 56);
+  assert.equal(colsFor('a4'), 64);
+  assert.equal(isPaperSheet('a4'), true);
+  assert.equal(isPaperSheet('76mm'), false);
+
+  const thermal = classifyPrinter({ name: 'Xprinter XP-58', port: 'USB001', driver: 'POS-58', offline: false });
+  assert.equal(thermal.kind, 'thermal');
+  assert.equal(thermal.supportsRaw, true);
+  assert.equal(thermal.available, true);
+
+  const pdf = classifyPrinter({ name: 'Microsoft Print to PDF', port: 'PORTPROMPT:', driver: 'Microsoft Print To PDF', offline: false });
+  assert.equal(pdf.kind, 'virtual');
+  assert.equal(pdf.supportsRaw, false);
+
+  const laser = classifyPrinter({ name: 'HP LaserJet Pro M404', port: 'WSD-1', driver: 'HP Universal Printing PCL 6', offline: true });
+  assert.equal(laser.kind, 'standard');
+  assert.equal(laser.supportsRaw, false);
+  assert.equal(laser.available, false);
+  assert.equal(laser.recommendedMode, 'browser');
+  assert.equal(laser.suggestedWidth, 'a4');
+  assert.equal(laser.statusLabel, 'Not connected');
+
+  const cups = parseCupsPrinters([
+    'printer Epson_TM_T82 is idle. enabled since Tue 01 Dec 2026',
+    'printer HP_LaserJet disabled since Tue 01 Dec 2026 - paused',
+    'system default destination: Epson_TM_T82',
+  ].join('\n'));
+  assert.deepEqual(cups, [
+    { name: 'Epson_TM_T82', port: 'CUPS', driver: 'CUPS', isDefault: true, offline: false },
+    { name: 'HP_LaserJet', port: 'CUPS', driver: 'CUPS', isDefault: false, offline: true },
+  ]);
+
+  for (const w of PAPER_FORMATS) {
+    const cols = colsFor(w);
+    const slip = renderSaleSlip(sampleSale, { ...nastySettings, receipt_paper_width: w });
+    for (const line of slip) {
+      const budget = line.wide ? Math.floor(cols / 2) : cols;
+      assert.ok(line.text.length <= budget, `${w} line over ${budget}: ${line.text}`);
+    }
+  }
+});
+
+serverTest('GET /api/printers includes availability metadata and POST /api/print routes browser/sheet/virtual jobs cleanly', async (baseUrl, db, auth) => {
+  const authed = await ensurePinChanged(baseUrl, auth);
+  const printer = require('../src/printer');
+  let rawCalls = 0;
+  const origSend = printer.sendRaw;
+  printer.sendRaw = async () => { rawCalls++; return { ok: true }; };
+  try {
+    // Universal paper formats and print_mode save cleanly
+    const save = await settingsPost(baseUrl, authed, { receipt_paper_width: 'a4', print_mode: 'browser' });
+    assert.equal(save.status, 200);
+    const saved = await save.json();
+    assert.equal(saved.receipt_paper_width, 'a4');
+    assert.equal(saved.print_mode, 'browser');
+
+    // Invalid print_mode rejects with 400
+    const badMode = await settingsPost(baseUrl, authed, { print_mode: 'magic' });
+    assert.equal(badMode.status, 400);
+
+    // browser mode returns driver_mode without invoking sendRaw
+    const drv = await printPost(baseUrl, authed, { kind: 'test' });
+    assert.equal(drv.status, 200);
+    assert.deepEqual(await drv.json(), { ok: false, fallback: true, driver_mode: true });
+    assert.equal(rawCalls, 0);
+
+    // auto mode + a4 sheet also routes through OS driver
+    await settingsPost(baseUrl, authed, { receipt_paper_width: 'a4', print_mode: 'auto' });
+    const a4Res = await printPost(baseUrl, authed, { kind: 'test' });
+    assert.equal(a4Res.status, 200);
+    assert.deepEqual(await a4Res.json(), { ok: false, fallback: true, driver_mode: true });
+    assert.equal(rawCalls, 0);
+
+    // auto mode + virtual PDF printer routes through OS driver without sendRaw
+    await settingsPost(baseUrl, authed, { receipt_paper_width: '80mm', print_mode: 'auto' });
+    const pdfRes = await printPost(baseUrl, authed, { kind: 'test', printer_name: 'Microsoft Print to PDF' });
+    assert.equal(pdfRes.status, 200);
+    assert.deepEqual(await pdfRes.json(), { ok: false, fallback: true, driver_mode: true });
+    assert.equal(rawCalls, 0);
+
+    // Check /api/printers returns availability classification if printers exist
+    const listRes = await fetch(`${baseUrl}/api/printers`, { headers: authed });
+    assert.ok([200, 502].includes(listRes.status));
+    if (listRes.status === 200) {
+      const { printers } = await listRes.json();
+      for (const p of printers) {
+        assert.equal(typeof p.available, 'boolean');
+        assert.ok(['thermal', 'virtual', 'standard'].includes(p.kind));
+      }
+    }
+  } finally {
+    printer.sendRaw = origSend;
+  }
+});
+
+test('auto-detection infers thermal width, mode routing, and parses PnP/Spooler metadata', () => {
+  const { classifyPrinter, resolvePaperWidth, resolvePrintMode, parsePrinterMeta, parsePrinters } = require('../src/printer');
+  const pos58 = classifyPrinter({ name: 'POS-58', port: 'USB002', driver: 'POS-58 11.3.0.0', offline: true, offlineReason: 'Not connected (Spooler stopped)', spoolerRunning: false });
+  assert.equal(pos58.kind, 'thermal');
+  assert.equal(pos58.suggestedWidth, '58mm');
+  assert.equal(pos58.recommendedMode, 'escpos');
+  assert.equal(pos58.available, false);
+  assert.equal(pos58.spoolerRunning, false);
+
+  const tm82 = classifyPrinter({ name: 'EPSON TM-T82 Receipt', port: 'USB001', driver: 'EPSON TM-T82', offline: false });
+  assert.equal(tm82.suggestedWidth, '80mm');
+  assert.equal(tm82.recommendedMode, 'escpos');
+
+  const impact = classifyPrinter({ name: 'EPSON TM-U220 Receipt', port: 'LPT1:', driver: 'EPSON TM-U220', offline: false });
+  assert.equal(impact.suggestedWidth, '76mm');
+
+  const canon = classifyPrinter({ name: 'Canon PIXMA G3010 series', port: 'WSD-2', driver: 'Canon G3010', offline: false });
+  assert.equal(canon.kind, 'standard');
+  assert.equal(canon.suggestedWidth, 'a4');
+  assert.equal(canon.recommendedMode, 'browser');
+
+  assert.equal(resolvePaperWidth('auto', { name: 'POS-58' }), '58mm');
+  assert.equal(resolvePaperWidth('auto', { name: 'EPSON TM-T82' }), '80mm');
+  assert.equal(resolvePaperWidth('auto', { name: 'HP LaserJet Pro M404' }), 'a4');
+  assert.equal(resolvePrintMode('auto', '58mm', { name: 'POS-58' }), 'escpos');
+  assert.equal(resolvePrintMode('auto', '80mm', { name: 'Canon PIXMA G3010' }), 'browser');
+  assert.equal(resolvePrintMode('auto', 'a4', { name: 'POS-58' }), 'browser');
+  assert.equal(resolvePrintMode('escpos', 'a4', { name: 'Microsoft Print to PDF' }), 'escpos');
+
+  const rawJson = JSON.stringify([
+    { Name: 'POS-58', PortName: 'USB002', DriverName: 'POS-58', Default: true, WorkOffline: true, OfflineReason: 'USB printer not connected', SpoolerRunning: false },
+    { Name: 'OneNote (Desktop)', PortName: 'nul:', DriverName: 'OneNote', Default: false, WorkOffline: false, OfflineReason: '', SpoolerRunning: false },
+  ]);
+  assert.deepEqual(Object.keys(parsePrinters(rawJson)[0]), ['name', 'port', 'driver', 'isDefault', 'offline']);
+  const meta = parsePrinterMeta(rawJson);
+  assert.equal(meta.spoolerRunning, false);
+  assert.equal(meta.byName['POS-58'].offlineReason, 'USB printer not connected');
+
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'printer.js'), 'utf8');
+  assert.match(src, /Win32_PnPEntity/);
+  assert.match(src, /Get-Service -Name Spooler/);
+  assert.match(src, /PrinterState\) -band 4\) -eq 0/, 'LIST_SCRIPT excludes PendingDeletion queues');
+  assert.match(src, /28d78fad-5a12-11d1-ae5b-0000f803a8c2/, 'USB hardware check resolves DeviceClasses port mapping');
+  assert.match(src, /elseif \(\(Test-Path \$regPath\) -or \(Test-Path \$devPath\)\)/, 'empty registry keys resolve to [] instead of 502');
+});
+
+serverTest('POST /api/print in auto mode routes thermal to direct ESC/POS (auto width) and desktop/virtual to OS driver', async (baseUrl, db, auth) => {
+  const authed = await ensurePinChanged(baseUrl, auth);
+  const printer = require('../src/printer');
+  const sentJobs = [];
+  const origSend = printer.sendRaw;
+  printer.sendRaw = async (target, bytes) => { sentJobs.push({ target, text: Buffer.from(bytes).toString('latin1') }); return { ok: true }; };
+  try {
+    const saveAuto = await settingsPost(baseUrl, authed, { receipt_paper_width: 'auto', print_mode: 'auto' });
+    assert.equal(saveAuto.status, 200);
+    assert.equal((await saveAuto.json()).receipt_paper_width, 'auto');
+
+    // Thermal 58mm queue auto-routes to direct ESC/POS using 58mm (32 col) ruler
+    const res58 = await printPost(baseUrl, authed, { kind: 'test', printer_name: 'POS-58' });
+    assert.equal(res58.status, 200);
+    assert.deepEqual(await res58.json(), { ok: true, fallback: false });
+    assert.equal(sentJobs.length, 1);
+    assert.equal(sentJobs[0].target, 'POS-58');
+    assert.ok(sentJobs[0].text.includes('<' + '-'.repeat(30) + '>'), 'auto width uses 32-col 58mm layout for POS-58');
+
+    // Desktop inkjet/laser queue auto-routes to OS / Browser driver without sendRaw
+    const hpRes = await printPost(baseUrl, authed, { kind: 'test', printer_name: 'HP LaserJet Pro M404' });
+    assert.equal(hpRes.status, 200);
+    assert.deepEqual(await hpRes.json(), { ok: false, fallback: true, driver_mode: true });
+    assert.equal(sentJobs.length, 1);
+  } finally {
+    printer.sendRaw = origSend;
+  }
+});
+
+test('defaultPrinter keeps physical queues ahead of virtual queues and prefers online physical over offline physical', () => {
+  const { defaultPrinter } = require('../src/printer');
+  // Unplugged physical default POS-58 must not be shadowed by OneNote/PDF
+  assert.equal(defaultPrinter([
+    { name: 'OneNote (Desktop)', port: 'nul:', driver: 'OneNote', isDefault: false, offline: false },
+    { name: 'Microsoft Print to PDF', port: 'PORTPROMPT:', driver: 'Microsoft Print To PDF', isDefault: false, offline: false },
+    { name: 'POS-58', port: 'USB002', driver: 'POS-58', isDefault: true, offline: true },
+  ]), 'POS-58');
+  // Online physical queue still wins over an offline physical default
+  assert.equal(defaultPrinter([
+    { name: 'OneNote (Desktop)', port: 'nul:', driver: 'OneNote', isDefault: false, offline: false },
+    { name: 'POS-58', port: 'USB002', driver: 'POS-58', isDefault: true, offline: true },
+    { name: 'HP LaserJet Pro M404', port: 'WSD-1', driver: 'HP PCL 6', isDefault: false, offline: false },
+  ]), 'HP LaserJet Pro M404');
 });

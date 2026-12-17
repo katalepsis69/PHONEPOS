@@ -346,8 +346,8 @@ test('Cloud Reorder parity, Stock CSV Import, and Two-Way Stock Sync end-to-end'
     assert.strictEqual(localA54.stock_quantity, 10);
 
     // 4. A sheet whose SKU case differs must UPDATE, not mint a phantom mirror
-    // row (the register matches NOCASE). A missing wholesale column must ride
-    // as blank + auto_price so the register applies its own markup, not retail.
+    // row (the register matches NOCASE), and omitted price columns must keep
+    // existing retail and wholesale prices instead of overwriting or zeroing them.
     const impRes2 = await fetch(`${running.base}/api/inventory/import`, {
       method: 'POST',
       headers: auth,
@@ -367,8 +367,8 @@ test('Cloud Reorder parity, Stock CSV Import, and Two-Way Stock Sync end-to-end'
     assert.strictEqual(hb4.commands_applied, 1);
     const repriced = getInventoryItem(db, partA.id);
     assert.strictEqual(repriced.cost_price, 1100);
-    assert.strictEqual(repriced.price_technician, 1320, 'missing wholesale auto-prices from the shop markup (20%), not retail');
-    assert.strictEqual(repriced.price_retail, 1650, 'missing retail auto-prices from the shop markup (50%)');
+    assert.strictEqual(repriced.price_technician, 1800, 'missing wholesale keeps existing price');
+    assert.strictEqual(repriced.price_retail, 2200, 'missing retail keeps existing price');
     assert.strictEqual(repriced.stock_quantity, 12, 'zero quantity leaves stock alone');
   } finally {
     if (child) await stopCloud(child);
@@ -482,4 +482,29 @@ serverTest('/api/inventory/receive is elevation-gated and receives stock', async
     body: JSON.stringify({ items: [] })
   });
   assert.equal(bad.status, 400);
+});
+
+dbTest('getReorderList custom date range divides cover_days by actual window days instead of 30', (db) => {
+  const { getReorderList } = require('../src/analytics');
+  const { adjustStock } = require('../src/inventory');
+  const part = createInventoryItem(db, {
+    brand: 'Xiaomi', model_name: 'Poco X5', part_type: 'Battery',
+    cost_price: 200, price_retail: 500, price_technician: 400,
+    stock_quantity: 5, min_stock_alert: 1
+  });
+  // Sold 5 units inside a 5-day window ending today -> velocity 1/day -> cover_days = 5.0 (< 14)
+  // Using hardcoded 30 days would compute (5 * 30) / 5 = 30.0 days and miss the alert!
+  const today = db.prepare("SELECT date('now','localtime') AS d").get().d;
+  const fromDate = db.prepare("SELECT date('now','localtime','-4 days') AS d").get().d;
+  createSale(db, {
+    customer_name: 'Vel Test', payment_method: 'cash',
+    items: [{ inventory_id: part.id, quantity: 5 }], amount_paid: 2500
+  });
+  // Top stock up by +5 so stock=5 > min_stock_alert=1, relying solely on velocity < 14d cover
+  adjustStock(db, part.id, 5, { reason: 'receive' });
+
+  const list = getReorderList(db, 'custom', today, fromDate);
+  const hit = list.find(r => r.id === part.id);
+  assert.ok(hit, 'part with 5 units and 5 sold over 5 days (5d cover < 14d) must alert in custom range');
+  assert.equal(hit.cover_days, 5);
 });

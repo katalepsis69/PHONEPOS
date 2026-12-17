@@ -394,3 +394,12 @@ test('the settle timer restores the hijacked field even when the gate refuses (#
   const gateAt = flush.indexOf("if (S.currentTab !== 'pos'");
   assert.ok(restoreAt > -1 && gateAt > -1 && restoreAt < gateAt, 'scan characters must not stay visible behind a modal');
 });
+
+test('scanning into pos-search-input while typed search text is present strips trailing burst and scans', () => {
+  const h = harness();
+  const search = h.field('pos-search-input', 'case ');
+  h.scanIntoSearch('6941234567890', search);
+
+  assert.deepEqual(h.S.cart, [{ id: 7, qty: 1 }], 'barcode burst appended after typed search text still adds part');
+  assert.equal(search.value, 'case', 'typed prefix stays preserved without the barcode digits');
+});

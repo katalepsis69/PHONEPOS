@@ -26,7 +26,7 @@ function repairError(message, code, status = 400) {
 }
 
 function cleanField(body, key) {
-  if (body?.[key] === undefined) return undefined;
+  if (body?.[key] === undefined || body[key] === null) return undefined;
   return String(body[key]).trim().slice(0, TEXT_CAPS[key]);
 }
 

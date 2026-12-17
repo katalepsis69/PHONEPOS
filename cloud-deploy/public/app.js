@@ -287,18 +287,32 @@ async function openPairingModal() {
   }
 }
 
-function copyPairingCode() {
+async function copyTextSafe(text) {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) {}
+  ta.remove();
+  return ok;
+}
+
+async function copyPairingCode() {
   if (!currentPairingCode) return;
-  navigator.clipboard.writeText(currentPairingCode).then(() => {
-    showToast(`Code ${currentPairingCode} copied`);
-  }).catch(() => {
-    showToast(`Code: ${currentPairingCode}`);
-  });
+  const ok = await copyTextSafe(currentPairingCode);
+  showToast(ok ? `Code ${currentPairingCode} copied` : `Code: ${currentPairingCode}`);
 }
 
 // Timestamp of the last refresh that actually returned data, so a failed poll
 // can say how stale the numbers on screen are.
 let lastOkRefreshAt = null;
+let refreshGen = 0;
 let lastOverviewState = null;
 const STALE_MAX_MS = 300000;
 const REGISTER_STALE_MS = 120000;
@@ -724,6 +738,7 @@ function setDeltaPill(el, delta) {
 
 async function refresh() {
   if (!loggedIn) return;
+  const gen = ++refreshGen;
   updateCloudSyncStateBadge({ inFlight: true });
   const countEl = document.getElementById('feed-count');
   if (countEl && !lastLoadedData) countEl.textContent = 'Syncing...';
@@ -753,6 +768,7 @@ async function refresh() {
       api('/api/inventory/reorder?days=' + reorderDays + shopQuery).catch(() => ({ days: reorderDays, rows: [] })),
       api('/api/rows?table=inventory&limit=5000' + shopQuery).catch(() => []),
     ]);
+    if (gen !== refreshGen) return;
 
     lastOverviewState = overview;
     const shopsBadge = document.getElementById('shops-badge');
@@ -1489,7 +1505,10 @@ function connectSSE() {
   es.addEventListener('open', () => {
     // Same rule as hello: green only when data is actually current.
     if (beacon && lastOkRefreshAt) { beacon.classList.remove('warn', 'off'); beacon.title = 'Live connection active'; }
-    refresh().catch(() => {});
+    // Avoid duplicating the boot-time 14-request refresh() when SSE opens right after init.
+    if (!lastOkRefreshAt || (Date.now() - lastOkRefreshAt) >= 5000) {
+      refresh().catch(() => {});
+    }
   });
 }
 
@@ -1655,20 +1674,7 @@ document.getElementById('feed-body')?.addEventListener('click', async e => {
   const idx = Number(btn.dataset.copyDebtorIdx);
   const text = cloudDebtorReminders[idx];
   if (!text) return;
-  let copied = false;
-  if (navigator.clipboard?.writeText) {
-    try { await navigator.clipboard.writeText(text); copied = true; } catch (_) {}
-  }
-  if (!copied) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    try { copied = document.execCommand('copy'); } catch (_) {}
-    ta.remove();
-  }
+  const copied = await copyTextSafe(text);
   showToast(copied ? 'Reminder copied. Paste in Messenger or SMS' : text);
 });
 
@@ -1796,7 +1802,7 @@ function triggerCsvDownload(filename, lines) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-function copyCloudReorderOrder() {
+async function copyCloudReorderOrder() {
   const rows = getActiveReorderRows(lastLoadedData);
   if (!rows.length) {
     showToast('Nothing to copy');
@@ -1822,10 +1828,8 @@ function copyCloudReorderOrder() {
   for (const [sup, items] of bySupplier) {
     lines.push(`=== ${sup} ===`, ...items, '');
   }
-  navigator.clipboard.writeText(lines.join('\n').trim()).then(
-    () => showToast(`Copied ${count} line${count === 1 ? '' : 's'} to clipboard`),
-    () => showToast('Clipboard unavailable')
-  );
+  const ok = await copyTextSafe(lines.join('\n').trim());
+  showToast(ok ? `Copied ${count} line${count === 1 ? '' : 's'} to clipboard` : 'Clipboard unavailable');
 }
 
 function getCloudExportProfileKey() {

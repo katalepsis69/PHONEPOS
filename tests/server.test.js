@@ -516,20 +516,17 @@ serverTest('Duplicate SKU returns 409, and inventory CSV export imports back rou
   assert.strictEqual(unchanged.length, before.length + 1);
 });
 
-serverTest('POST /api/inventory/bulk-edit and auto-pricing import via REST API', async (baseUrl, db, auth) => {
+serverTest('POST /api/inventory/bulk-edit and import via REST API', async (baseUrl, db, auth) => {
   auth = await ensurePinChanged(baseUrl, auth); // bulk-edit and import refuse the factory PIN
-  // 1. Auto-pricing import
+  // 1. Explicit-price import (no auto-markup)
   const resImport = await fetch(`${baseUrl}/api/inventory/import`, {
     method: 'POST',
     headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       rows: [
-        { brand: 'Infinix', model_name: 'Hot 30', part_type: 'Screen', cost_price: '500', stock_quantity: '3' },
-        { brand: 'Tecno', model_name: 'Spark 10', part_type: 'Battery', cost_price: '300', stock_quantity: '2' }
-      ],
-      auto_price: true,
-      retail_markup: 50,
-      wholesale_markup: 20
+        { brand: 'Infinix', model_name: 'Hot 30', part_type: 'Screen', cost_price: '500', price_retail: '750', price_technician: '600', stock_quantity: '3' },
+        { brand: 'Tecno', model_name: 'Spark 10', part_type: 'Battery', cost_price: '300', price_retail: '450', price_technician: '360', stock_quantity: '2' }
+      ]
     })
   });
   assert.strictEqual(resImport.status, 200);
@@ -1449,4 +1446,19 @@ serverTest('GET /api/settings never leaks the trial seal secret', async (baseUrl
   const body = await res.json();
   assert.ok(!Object.prototype.hasOwnProperty.call(body, 'trial_seal_secret'), 'the per-install trial secret must not leave via /api/settings');
   assert.ok(!Object.prototype.hasOwnProperty.call(body, 'sync_token'));
+});
+
+serverTest('GET static assets return ETag with no-cache and honor If-None-Match 304', async (baseUrl) => {
+  const first = await fetch(`${baseUrl}/styles.css`);
+  assert.equal(first.status, 200);
+  const etag = first.headers.get('etag');
+  assert.ok(etag, 'static asset response should include ETag');
+  assert.equal(first.headers.get('cache-control'), 'no-cache');
+  await first.text();
+
+  const second = await fetch(`${baseUrl}/styles.css`, {
+    headers: { 'If-None-Match': etag }
+  });
+  assert.equal(second.status, 304);
+  assert.equal(await second.text(), '');
 });

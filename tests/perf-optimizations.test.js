@@ -26,6 +26,9 @@ dbTest('SQLite sets synchronous = NORMAL, memory temp_store, 16MB cache, and cre
   );
   for (const name of [
     'idx_sale_items_inv',
+    'idx_returns_rep_inv',
+    'idx_repairs_sale_id',
+    'idx_inventory_active_profile',
     'idx_op_log_created_at',
     'idx_cash_adj_created_at',
     'idx_cash_adj_source',
@@ -34,10 +37,13 @@ dbTest('SQLite sets synchronous = NORMAL, memory temp_store, 16MB cache, and cre
     'idx_shifts_opened',
     'idx_shifts_closed',
     'idx_sales_open_credit',
+    'idx_sales_voided',
     'idx_outbox_synced'
   ]) {
     assert.ok(indexes.has(name), `missing expected index: ${name}`);
   }
+
+  assert.strictEqual(indexes.has('idx_sale_items_inv_id'), false, 'duplicate idx_sale_items_inv_id must be dropped');
 
   // Dirty SKU normalizes on reopen without closing the helper's tracked handle.
   db.prepare(`
@@ -169,6 +175,12 @@ serverTest('HTTP API emits Server-Timing headers and /api/dashboard?lite=1 skips
   const full = await fullRes.json();
   assert.ok(full.products && Array.isArray(full.dead_stock) && full.backup);
 
+  // Static files support gzip compression when requested and stay readable.
+  const staticRes = await fetch(`${baseUrl}/styles.css`, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.strictEqual(staticRes.status, 200);
+  assert.match(staticRes.headers.get('vary') || '', /Accept-Encoding/);
+  assert.ok((await staticRes.text()).includes('.receipt-preview'));
+
   const liteRes = await fetch(`${baseUrl}/api/dashboard?period=day&lite=1`, { headers: auth });
   assert.strictEqual(liteRes.status, 200);
   assert.match(liteRes.headers.get('server-timing') || '', /app;dur=\d+\.\d+/);
@@ -299,6 +311,8 @@ test('POS shelf paginates at 100 rows and lookupBarcode resolves via O(1) Map', 
 
   assert.strictEqual(ctx.lookupBarcode('sku-250')?.id, 250);
   assert.strictEqual(ctx.lookupBarcode('missing'), null);
+  assert.strictEqual(ctx.lookupPartById(250)?.sku_barcode, 'SKU-250');
+  assert.strictEqual(ctx.lookupPartById(-999), null);
 
   ctx.renderPartsTable();
   assert.strictEqual((el('pos-parts-body').innerHTML.match(/<tr/g) || []).length, 100);

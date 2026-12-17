@@ -8,11 +8,22 @@ import { renderPartsTable } from './views/pos.js';
 import { itemVisibleInProfile } from './views/inventory.js';
 import { openCustomerLedger } from './views/backoffice.js';
 
+const PALETTE_LIMIT = 6;
+function takeMatches(list, pred, limit = PALETTE_LIMIT) {
+  const hits = [];
+  for (const item of list) {
+    if (!pred(item)) continue;
+    hits.push(item);
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
+
 const PALETTE_GROUPS = [
   {
     label: 'Customers',
-    match: q => S.allCustomersCache.filter(c =>
-      c.customer_name.toLowerCase().includes(q) || String(c.customer_phone || '').includes(q)).slice(0, 6),
+    match: q => takeMatches(S.allCustomersCache, c =>
+      c.customer_name.toLowerCase().includes(q) || String(c.customer_phone || '').includes(q)),
     pick: c => openCustomerLedger(c.customer_name),
     render: c => ({
       main: escHtml(c.customer_name),
@@ -23,10 +34,10 @@ const PALETTE_GROUPS = [
     label: 'Parts',
     match: q => {
       const mode = S.shopSettings?.business_type || 'hybrid';
-      return (S.posCatalog || S.inventoryItems).filter(p =>
+      return takeMatches(S.posCatalog || S.inventoryItems, p =>
         itemVisibleInProfile(p, mode) &&
         `${p.item_name || ''} ${p.brand} ${p.model_name} ${p.part_type} ${p.category || ''} ${p.sku_barcode || ''}`.toLowerCase().includes(q)
-      ).slice(0, 6);
+      );
     },
     pick: p => {
       switchTab('pos');

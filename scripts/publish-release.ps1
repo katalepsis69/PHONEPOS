@@ -263,7 +263,7 @@ function Get-DefaultReleaseNotes([string]$relTag) {
 Here is a summary of features and improvements in this release, written for shop owners and cashiers.
 
 ### Highlights in this update:
-- Simplified Excel and CSV parts import with automatic markup calculation from cost.
+- Simplified Excel and CSV parts import with 3-column and full templates plus inline column mapping.
 - Added friendly bilingual micro-hints (English and Tagalog) throughout counter and screens.
 - Added fast counter shortcuts for checkout, customer search, price tiers, and claim stubs.
 - System stability, thermal receipt printing, and automated daily backup improvements.

@@ -357,7 +357,7 @@ dbTest('op_id replay: adjust-stock and import answer once', (db) => {
   assert.strictEqual(imp.stock_quantity, 4, 'the replay did not receive the quantity twice');
 });
 
-dbTest('importInventory: auto-pricing calculates retail and wholesale markup and preserves restock prices', (db) => {
+dbTest('importInventory: preserves existing restock prices and applies explicit prices without markup', (db) => {
   // Existing part with initial prices: Retail 1500, Wholesale 1200, Cost 1000
   createInventoryItem(db, {
     brand: 'Apple',
@@ -370,69 +370,59 @@ dbTest('importInventory: auto-pricing calculates retail and wholesale markup and
     stock_quantity: 5
   });
 
-  // 1. Restock with empty prices and auto_price: true -> preserves existing retail and wholesale
+  // 1. Restock with empty prices -> preserves existing retail and wholesale
   importInventory(db, [
     { sku_barcode: 'IP12-OLED', stock_quantity: '3' }
-  ], {}, { auto_price: true, retail_markup: 50, wholesale_markup: 20 });
+  ]);
 
   const restocked = getInventoryByBarcode(db, 'IP12-OLED');
   assert.strictEqual(restocked.stock_quantity, 8);
   assert.strictEqual(restocked.price_retail, 1500, 'Preserves existing retail price when blank in restock');
   assert.strictEqual(restocked.price_technician, 1200, 'Preserves existing wholesale price when blank in restock');
 
-  // 2. New part with cost 800 and empty prices + auto_price: true -> calculates retail (800 + 50% = 1200) and wholesale (800 + 20% = 960)
+  // 2. New part with blank prices defaults to 0 (no auto-markup)
   importInventory(db, [
     { brand: 'Samsung', model_name: 'A52', part_type: 'Screen', cost_price: '800', stock_quantity: '2' }
-  ], {}, { auto_price: true, retail_markup: 50, wholesale_markup: 20 });
+  ]);
 
-  const autoNew = db.prepare("SELECT * FROM inventory WHERE model_name = 'A52'").get();
-  assert.strictEqual(autoNew.cost_price, 800);
-  assert.strictEqual(autoNew.price_retail, 1200, 'Calculates retail = cost + 50%');
-  assert.strictEqual(autoNew.price_technician, 960, 'Calculates wholesale = cost + 20%');
+  const blankPrices = db.prepare("SELECT * FROM inventory WHERE model_name = 'A52'").get();
+  assert.strictEqual(blankPrices.cost_price, 800);
+  assert.strictEqual(blankPrices.price_retail, 0, 'Blank retail price defaults to 0');
+  assert.strictEqual(blankPrices.price_technician, 0, 'Blank wholesale price defaults to 0');
 
-  // 3. Explicit price in import overrides auto_price calculation
+  // 3. Explicit price in import is saved directly
   importInventory(db, [
     { brand: 'Xiaomi', model_name: 'Note 11', part_type: 'Battery', cost_price: '400', price_retail: '750', price_technician: '550', stock_quantity: '5' }
-  ], {}, { auto_price: true, retail_markup: 50, wholesale_markup: 20 });
+  ]);
 
   const explicit = db.prepare("SELECT * FROM inventory WHERE model_name = 'Note 11'").get();
-  assert.strictEqual(explicit.price_retail, 750, 'Explicit retail price overrides auto-markup');
-  assert.strictEqual(explicit.price_technician, 550, 'Explicit wholesale price overrides auto-markup');
+  assert.strictEqual(explicit.price_retail, 750);
+  assert.strictEqual(explicit.price_technician, 550);
 
-  // 4. Restock with identical cost and blank prices preserves custom prices
+  // 4. Restock with changed cost and blank prices still preserves existing selling prices
   createInventoryItem(db, {
     brand: 'Google',
     model_name: 'Pixel 7',
     part_type: 'Screen',
     sku_barcode: 'P7-SCR',
     cost_price: 2000,
-    price_retail: 3800, // Custom 90% markup
+    price_retail: 3800,
     price_technician: 2900,
     stock_quantity: 2
   });
 
   importInventory(db, [
-    { sku_barcode: 'P7-SCR', stock_quantity: '3', cost_price: '2000' }
-  ], {}, { auto_price: true, retail_markup: 50, wholesale_markup: 20 });
-
-  const pixelSame = getInventoryByBarcode(db, 'P7-SCR');
-  assert.strictEqual(pixelSame.stock_quantity, 5);
-  assert.strictEqual(pixelSame.price_retail, 3800, 'Custom retail price preserved when cost did not change');
-  assert.strictEqual(pixelSame.price_technician, 2900, 'Custom wholesale price preserved when cost did not change');
-
-  // 5. Restock with changed cost and blank prices recalculates with markup
-  importInventory(db, [
     { sku_barcode: 'P7-SCR', stock_quantity: '2', cost_price: '2200' }
-  ], {}, { auto_price: true, retail_markup: 50, wholesale_markup: 20 });
+  ]);
 
   const pixelChanged = getInventoryByBarcode(db, 'P7-SCR');
-  assert.strictEqual(pixelChanged.stock_quantity, 7);
+  assert.strictEqual(pixelChanged.stock_quantity, 4);
   assert.strictEqual(pixelChanged.cost_price, 2200);
-  assert.strictEqual(pixelChanged.price_retail, 3300, 'Retail recalculated when cost changed (2200 + 50%)');
-  assert.strictEqual(pixelChanged.price_technician, 2640, 'Wholesale recalculated when cost changed (2200 + 20%)');
+  assert.strictEqual(pixelChanged.price_retail, 3800, 'Retail stays preserved when omitted on restock');
+  assert.strictEqual(pixelChanged.price_technician, 2900, 'Wholesale stays preserved when omitted on restock');
 });
 
-dbTest('bulkEditInventory: adjust prices, recalculate markups, update fields, and archive', (db) => {
+dbTest('bulkEditInventory: adjust prices, update fields, and archive', (db) => {
   const item1 = createInventoryItem(db, {
     brand: 'Apple', model_name: 'iPhone 13', part_type: 'LCD', cost_price: 1000,
     price_retail: 1500, price_technician: 1200, stock_quantity: 4
@@ -469,19 +459,12 @@ dbTest('bulkEditInventory: adjust prices, recalculate markups, update fields, an
   assert.strictEqual(p1.price_retail, 1440);
   assert.strictEqual(p1.price_technician, 1300);
 
-  // 3. recalculate_markup from cost (50% retail, 20% wholesale)
-  const res3 = bulkEditInventory(db, {
+  // 3. recalculate_markup is removed and rejected as an unknown action
+  assert.throws(() => bulkEditInventory(db, {
     ids: [item1.id, item2.id],
     action: 'recalculate_markup',
     params: { retail_markup: 50, wholesale_markup: 20 }
-  }, ctx);
-  assert.strictEqual(res3.updated, 2);
-  p1 = getInventoryItem(db, item1.id);
-  p2 = getInventoryItem(db, item2.id);
-  assert.strictEqual(p1.price_retail, 1500);
-  assert.strictEqual(p1.price_technician, 1200);
-  assert.strictEqual(p2.price_retail, 3000);
-  assert.strictEqual(p2.price_technician, 2400);
+  }, ctx), /Unknown bulk edit action/);
 
   // 4. update_fields (supplier, location, min_stock_alert)
   const res4 = bulkEditInventory(db, {
@@ -606,4 +589,48 @@ dbTest('bulkEditInventory rolls back the whole batch when a later row fails', (d
   for (const id of [a.id, b.id, c.id]) {
     assert.strictEqual(getInventoryItem(db, id).supplier, 'Old', 'all-or-nothing: no partial bulk edit survives');
   }
+});
+
+dbTest('importInventory pre-validates existing-row updates and SKU collisions per row', (db) => {
+  createInventoryItem(db, { brand: 'Apple', model_name: 'iPhone 13', part_type: 'LCD', price_retail: 2000, stock_quantity: 3, sku_barcode: 'SKU-A' });
+  createInventoryItem(db, { brand: 'Samsung', model_name: 'A52', part_type: 'LCD', price_retail: 1800, stock_quantity: 2, sku_barcode: 'SKU-B' });
+
+  const res = importInventory(db, [
+    { brand: 'Apple', model_name: 'iPhone 13', part_type: 'LCD', price_retail: 'not-a-number', stock_quantity: '1' },
+    { brand: 'Samsung', model_name: 'A52', part_type: 'LCD', sku_barcode: 'SKU-SHARED', stock_quantity: '1' },
+    { brand: 'Oppo', model_name: 'A17', part_type: 'LCD', sku_barcode: 'SKU-SHARED', stock_quantity: '1' },
+    { brand: 'Xiaomi', model_name: 'Note 12', part_type: 'Battery', price_retail: '900', stock_quantity: '4' }
+  ]);
+  assert.strictEqual(res.created, 1);
+  assert.strictEqual(res.updated, 1);
+  assert.strictEqual(res.errors.length, 2);
+  assert.match(res.errors[0], /^Row 1:/);
+  assert.match(res.errors[1], /^Row 3:.*Duplicate SKU/);
+  assert.strictEqual(db.prepare("SELECT stock_quantity FROM inventory WHERE model_name = 'Note 12'").get().stock_quantity, 4);
+});
+
+dbTest('importInventory catches cumulative negative stock adjustments across multiple rows per SKU', (db) => {
+  createInventoryItem(db, { brand: 'Apple', model_name: 'iPhone 12', part_type: 'LCD', price_retail: 1500, stock_quantity: 4, sku_barcode: 'SKU-CUM' });
+  const res = importInventory(db, [
+    { sku_barcode: 'SKU-CUM', stock_quantity: '-3' },
+    { sku_barcode: 'SKU-CUM', stock_quantity: '-3' },
+    { brand: 'Samsung', model_name: 'A14', part_type: 'Battery', price_retail: 700, stock_quantity: '2' }
+  ]);
+  assert.strictEqual(res.updated, 1);
+  assert.strictEqual(res.created, 1);
+  assert.strictEqual(res.errors.length, 1);
+  assert.match(res.errors[0], /^Row 2:.*Insufficient stock/);
+  assert.strictEqual(db.prepare("SELECT stock_quantity FROM inventory WHERE sku_barcode = 'SKU-CUM'").get().stock_quantity, 1);
+  assert.strictEqual(db.prepare("SELECT stock_quantity FROM inventory WHERE model_name = 'A14'").get().stock_quantity, 2);
+});
+
+dbTest('receiveInventory ignores whitespace op_id and rejects oversized op_id cleanly', (db) => {
+  const { receiveInventory } = require('../src/inventory');
+  const item = createInventoryItem(db, { brand: 'Vivo', model_name: 'Y11', part_type: 'LCD', price_retail: 900, stock_quantity: 2 });
+  const r1 = receiveInventory(db, [{ id: item.id, quantity: 3, op_id: '   ' }]);
+  const r2 = receiveInventory(db, [{ id: item.id, quantity: 4, op_id: '' }]);
+  assert.strictEqual(r1[0].replayed, undefined);
+  assert.strictEqual(r2[0].replayed, undefined);
+  assert.strictEqual(getInventoryItem(db, item.id).stock_quantity, 9);
+  assert.throws(() => receiveInventory(db, [{ id: item.id, quantity: 1, op_id: 'x'.repeat(63) }]), /op_id too long/);
 });

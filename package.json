@@ -1,6 +1,6 @@
 {
   "name": "phone-repair-pos",
-  "version": "1.6",
+  "version": "1.7",
   "description": "Offline Phone Parts POS & Repair Management (0 runtime dependencies)",
   "main": "src/server.js",
   "scripts": {
@@ -9,7 +9,7 @@
     "build:css": "tailwindcss -i public/tailwind.css -o public/tailwind.build.css --minify && node scripts/compat-css.js",
     "seed": "node src/seed.js",
     "license": "node scripts/generate-license.js",
-    "build:exe": "npm run build:css && npm run build:exe:artifacts && npm run verify:exe && npm run release:customer",
+    "build:exe": "npm run build:css && npm run build:exe:artifacts && npm run release:customer",
     "build:exe:artifacts": "node scripts/build-artifacts.js",
     "build:license-exe": "node scripts/build-license-exe.js",
     "verify:exe": "node scripts/verify-exe.js",

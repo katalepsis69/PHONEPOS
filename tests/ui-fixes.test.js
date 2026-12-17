@@ -468,11 +468,11 @@ test('a no-sale test receipt rides the thermal machinery for the printer check',
   // async now: the ask goes to the server first (Task 5) and window.print() only
   // runs when that send fails, so the printable copy still has to be built here.
   assert.match(receipts, /export async function printTestReceipt\(\)/);
-  assert.match(receipts, /applyPrintPageSize\(\)/);
+  assert.match(receipts, /applyPrintPageSize\(/);
   assert.match(receipts, /printable\.innerHTML = `/);
   // Page width is the roll, box width the printable window — a page narrower
   // than the driver's paper form gets centred and every line shifts right.
-  assert.match(receipts, /@page \{ size: \$\{paperWidthMm\(\)\}mm/);
+  assert.match(receipts, /@page \{ size: \$\{paperWidthMm\([^)]*\)\}mm/);
   assert.match(receipts, /measurePrintHeightPx\(printableMm\)/);
   assert.match(main, /'print-test': \(\) => printTestReceipt\(\)/);
   assert.match(index, /data-action="print-test"/);
@@ -505,7 +505,7 @@ test('a sale receipt goes to the printer queue first and the dialog only as fall
   // reprint carries drawer_kick:false — a reprint is not a sale, and the
   // route's default kick would pulse the drawer again.
   assert.match(receipts, /if \(!\(await printSlip\(\{ kind: 'sale', sale_id: S\.lastSaleForReprint\.id, drawer_kick: false \}\)\)\) window\.print\(\);/);
-  assert.match(receipts, /if \(!\(await printSlip\(\{ kind: 'test' \}\)\)\) window\.print\(\);/);
+  assert.match(receipts, /const payload = \{\s*kind: 'test',\s*paper_width: paperWidth,[\s\S]*?const sent = await printSlip\(payload\);[\s\S]*?else if \(!sent\) window\.print\(\);/);
   assert.match(pos, /autoPrintSlip\(\{ kind: 'sale', sale_id: sale\.id \}, \(\) => renderReceipt\(sale\)\)/);
   for (const [name, src] of [['receipts.js', receipts], ['views/backoffice.js', backoffice]]) {
     assert.match(src, /window\.print\(\)/, `${name} lost the browser fallback`);
@@ -545,20 +545,16 @@ test('the printer picker lists queues and says so when there are none', () => {
 });
 
 test('the picker saves the chosen queue and Refresh is wired through main.js', () => {
-  assert.match(auth, /const printer_name = document\.getElementById\('settings-printer'\)\?\.value \|\| '';/);
-  // Only a queue the operator actually moved rides the POST. The server
-  // validates printer_name by enumerating the spooler again, and that read can
-  // fail or burn its 15 s timeout, which would 400/502 an unrelated footer or
-  // warranty edit. A picker that never loaded reads '' and is covered by the
-  // same guard, so an unlucky save can never blank the saved queue either.
-  assert.match(auth, /\.\.\.\(printer_name && printer_name !== \(S\.shopSettings\.printer_name \|\| ''\) \? \{ printer_name \} : \{\}\)/);
+  assert.match(auth, /const rawPrinter = printerEl && !printerEl\.disabled \? \(printerEl\.value \|\| ''\) : '';/);
+  assert.match(auth, /const nextPrinter = rawPrinter === '__auto__' \? '' : rawPrinter;/);
+  assert.match(auth, /\.\.\.\(shouldSendPrinter \? \{ printer_name: nextPrinter \} : \{\}\)/);
   assert.match(main, /'refresh-printers': \(\) => loadPrinters\(\)/);
   assert.match(main, /import \{[^}]*loadPrinters[^}]*\} from '\.\/auth\.js'/);
 });
 
 test('the settings save puts printer_name on the wire only when the queue changed', async () => {
   const save = auth.slice(auth.indexOf('export async function saveShopSettings('), auth.indexOf("// Security tab's own action"));
-  const post = async ({ picker, saved }) => {
+  const post = async ({ picker, saved, loaded, dirty, printingHidden = true, disabled = false }) => {
     const values = {
       'settings-gcash-name': 'Shop GCash', 'settings-owner-name': 'Owner',
       'settings-shop-address': 'Address', 'settings-gcash-number': '09170000000',
@@ -568,7 +564,18 @@ test('the settings save puts printer_name on the wire only when the queue change
       'settings-sync-url': '', 'settings-sync-token': ''
     };
     let body = null;
-    const document = { getElementById: id => (id in values ? { value: values[id] } : null) };
+    const document = {
+      getElementById: id => {
+        if (!(id in values)) return null;
+        if (id === 'settings-printer') {
+          return { value: values[id], disabled, dataset: { loaded: loaded ?? '', dirty: dirty ?? '' } };
+        }
+        return { value: values[id] };
+      },
+      querySelector: sel => (sel === '[data-settings-pane="printing"]'
+        ? { classList: { contains: c => c === 'hidden' && printingHidden } }
+        : null),
+    };
     const fetch = async (_url, opts) => {
       body = JSON.parse(opts.body);
       return { ok: true, json: async () => ({ printer_name: body.printer_name ?? saved }) };
@@ -584,16 +591,23 @@ test('the settings save puts printer_name on the wire only when the queue change
   };
   // Unchanged selection: the field is absent, so the save cannot be taken down
   // by a queue enumeration nobody asked for.
-  const same = await post({ picker: 'POS-58', saved: 'POS-58' });
+  const same = await post({ picker: 'POS-58', saved: 'POS-58', loaded: '1' });
   assert.ok(!('printer_name' in same), 'an untouched picker does not resend the queue');
   assert.equal(same.shop_footer_note, 'footer', 'the rest of the edit still saves');
-  // Changed selection: the new queue is sent and validated exactly as before.
-  assert.equal((await post({ picker: 'Xprinter XP-58', saved: 'POS-58' })).printer_name, 'Xprinter XP-58');
-  // Never-loaded picker (Detecting/failed/empty all read ''): an unrelated save
-  // neither resends nor blanks the stored queue.
-  assert.ok(!('printer_name' in await post({ picker: '', saved: 'POS-58' })), 'an unloaded picker cannot clear the queue');
+  // Changed selection: the new queue is sent and validated.
+  assert.equal((await post({ picker: 'Xprinter XP-58', saved: 'POS-58', loaded: '1', dirty: '1' })).printer_name, 'Xprinter XP-58');
+  // Never-loaded / disabled picker: an unrelated save neither resends nor blanks the stored queue.
+  assert.ok(!('printer_name' in await post({ picker: '', saved: 'POS-58', disabled: true })), 'a disabled picker cannot clear the queue');
+  // Unconfigured shop (__auto__) + unrelated Store save does not pin anything.
+  assert.ok(!('printer_name' in await post({ picker: '__auto__', saved: '', loaded: '1' })), 'automatic stays unset');
+  // Explicit __auto__ clears a previously pinned printer when Printing pane is active or dirty.
+  assert.equal((await post({ picker: '__auto__', saved: 'POS-58', loaded: '1', dirty: '1' })).printer_name, '');
+  // Vanished saved printer is not overwritten by an unrelated Store save.
+  assert.ok(!('printer_name' in await post({ picker: 'POS-58', saved: 'ZZ GONE', loaded: '1', dirty: '', printingHidden: true })), 'Store save leaves vanished printer untouched');
+  // Vanished saved printer IS replaced when saving from the Printing pane.
+  assert.equal((await post({ picker: 'POS-58', saved: 'ZZ GONE', loaded: '1', dirty: '', printingHidden: false })).printer_name, 'POS-58');
   // The first queue ever chosen, with nothing stored yet.
-  assert.equal((await post({ picker: 'POS-58', saved: '' })).printer_name, 'POS-58');
+  assert.equal((await post({ picker: 'POS-58', saved: '', loaded: '1', dirty: '1' })).printer_name, 'POS-58');
 });
 
 // The real loadPrinters source against a stubbed document/fetch: every picker
@@ -720,34 +734,282 @@ test('a vanished saved queue preselects what the server itself would print on', 
   assert.match(nothing['settings-printer-note'].textContent, /Saved printer "ZZ GONE" is not installed here/);
 });
 
-test('a shop that never configured a printer still gets one queue marked selected', async () => {
-  // An empty saved name matches no row, which is the same hole a vanished queue
-  // opened: no option is selected, the browser displays whichever queue WMI
-  // returned first, and the next unrelated settings save persists it, because a
-  // real name differs from the stored empty string and so clears the "only send
-  // it when it changed" guard. This machine's live order puts the offline
-  // Xprinter XP-58 first, so a shop editing only its footer would have pinned
-  // receipts to a dead queue.
+test('a shop that never configured a printer selects Automatic instead of pinning a queue', async () => {
   const never = await runPicker({
     payload: { printers: [
       { name: 'Xprinter XP-58', port: 'USB001', isDefault: false, offline: true },
       { name: 'POS-58', port: 'USB002', isDefault: true, offline: false }
     ] }
   });
-  assert.deepEqual(selectedOf(never['settings-printer'].innerHTML), ['POS-58'],
-    'the online default is preselected, not the first row WMI happened to return');
-  // Nothing was ever saved, so nothing vanished: the note must stay quiet rather
-  // than report a missing queue the shop never had.
+  assert.deepEqual(selectedOf(never['settings-printer'].innerHTML), ['__auto__'],
+    'an unconfigured shop stays on Automatic');
+  assert.match(never['settings-printer'].innerHTML, /Automatic \(Windows default: POS-58\)/,
+    'Automatic option names the online default target');
   assert.equal(never['settings-printer-note'].textContent, '', 'no saved-printer claim for an unconfigured shop');
-  // The same tiers as the vanished case, and the picker still unlocks.
   const noDefault = await runPicker({
     payload: { printers: [
       { name: 'DOWN-1', port: 'USB003', isDefault: false, offline: true },
       { name: 'UP-2', port: 'USB004', isDefault: false, offline: false }
     ] }
   });
-  assert.deepEqual(selectedOf(noDefault['settings-printer'].innerHTML), ['UP-2'], 'first online queue when no row is the default');
+  assert.deepEqual(selectedOf(noDefault['settings-printer'].innerHTML), ['__auto__']);
+  assert.match(noDefault['settings-printer'].innerHTML, /Automatic \(Windows default: UP-2\)/,
+    'first online queue when no row is the default');
   assert.equal(never['settings-printer'].disabled, false);
+});
+
+test('loadPrinters and loadReceiptPreview discard stale responses out of order', async () => {
+  const authMod = source('public/js/auth.js');
+  assert.match(authMod, /const seq = \(loadPrinters\._seq = \(loadPrinters\._seq \|\| 0\) \+ 1\);/);
+  assert.match(authMod, /const seq = \(loadReceiptPreview\._seq = \(loadReceiptPreview\._seq \|\| 0\) \+ 1\);/);
+});
+
+test('browser print fallbacks match airy/boxed templates, call applyPrintPageSize on pickup, and guard null payment_method', () => {
+  const receiptsSrc = source('public/js/receipts.js');
+  const stylesSrc = source('public/styles.css');
+  assert.match(stylesSrc, /#printable-receipt \.rcp-rule-double \{\s*border-top: 3px double #000 !important;/);
+
+  const fnCode = receiptsSrc
+    .replace(/^import .*$/gm, '')
+    .replace(/export /g, '');
+  const printable = { className: '', innerHTML: '' };
+  const container = { innerHTML: '' };
+  let pageSizeCalls = 0;
+  const tag = { textContent: '' };
+  const probe = { style: { cssText: '' }, innerHTML: '', offsetHeight: 320 };
+  const ctx = vm.createContext({
+    S: {
+      shopSettings: {
+        gcash_name: 'Shop A',
+        gcash_number: '0917-000-0000',
+        receipt_paper_width: '80mm',
+        receipt_template: 'airy',
+        receipt_item_rows: 'auto',
+        warranty_days: '7',
+        warranty_policy_text: '7d policy',
+        shop_footer_note: 'Thanks',
+      }
+    },
+    PLACEHOLDER_SHOP: { name: 'TechParts Repair & POS', number: '0917-123-4567' },
+    DEVICE_LINE_PREFIX: 'DEVICE · ',
+    calculateWarrantyExpiry: () => '2026-12-24',
+    escHtml: v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'),
+    fmtMoney: n => '₱' + Number(n || 0).toFixed(2),
+    formatDateTime: () => 'Dec 17, 2026',
+    isFiniteAmount: n => n === undefined || n === null || n === '' || Number.isFinite(Number(n)),
+    showToast() {},
+    warrantyDays: d => Number(d || 7),
+    CSSMediaRule: function () {},
+    document: {
+      styleSheets: [],
+      head: { appendChild() {} },
+      body: { appendChild() {} },
+      getElementById: id => {
+        if (id === 'receipt-content') return container;
+        if (id === 'printable-receipt') return printable;
+        if (id === 'print-page-size') { pageSizeCalls++; return tag; }
+        if (id === 'print-height-probe') return probe;
+        return null;
+      },
+      querySelector: () => null,
+      createElement: () => ({ id: '', style: { cssText: '' }, textContent: '' }),
+    },
+  });
+  vm.runInContext(fnCode, ctx);
+
+  ctx.renderReceipt({
+    id: 1, sale_code: 'S-1', customer_name: 'Ana', payment_method: null,
+    subtotal: 100, discount: 0, total_amount: 100, amount_paid: 100, change_amount: 0, credit_balance: 0,
+    items: [{ item_type: 'part', item_name: 'Glass', quantity: 1, unit_price: 100, total_price: 100 }],
+    returns: [],
+  });
+  assert.ok(!printable.innerHTML.includes('border-top: 1px dashed'), 'airy template uses spacing instead of dashed rules');
+  assert.ok(printable.innerHTML.includes('height: 6px'), 'airy template inserts whitespace spacers');
+
+  ctx.S.shopSettings.receipt_template = 'boxed';
+  ctx.renderReceipt({
+    id: 2, sale_code: 'S-2', customer_name: 'Ana', payment_method: 'cash',
+    subtotal: 100, discount: 0, total_amount: 100, amount_paid: 100, change_amount: 0, credit_balance: 0,
+    items: [{ item_type: 'part', item_name: 'Glass', quantity: 1, unit_price: 100, total_price: 100 }],
+    returns: [],
+  });
+  assert.ok(printable.innerHTML.includes('rcp-rule-double'), 'boxed template uses double-rule dividers');
+
+  ctx.renderSettlementReceipt({ id: 9, amount_paid: 50, payment_method: null }, { customer_name: 'Ana', total_credit_balance: 0 });
+  assert.ok(printable.innerHTML.includes('SETTLEMENT RECEIPT'));
+
+  const beforePickup = pageSizeCalls;
+  ctx.renderPickupReadyNotice({ ref_code: 'REP-1', customer_name: 'Ana' });
+  ctx.renderPickupFallbackNotice('REP-1');
+  assert.equal(pageSizeCalls, beforePickup + 2, 'both pickup notice renderers call applyPrintPageSize()');
+
+  assert.equal(ctx.paperClassFor('76mm'), 'thermal-76mm');
+  assert.equal(ctx.paperClassFor('a5'), 'paper-a5');
+  assert.equal(ctx.paperClassFor('a4'), 'paper-a4');
+  ctx.applyPrintPageSize('a4');
+  assert.equal(tag.textContent, '@page { size: A4 portrait; margin: 12mm; }');
+  ctx.applyPrintPageSize('a5');
+  assert.equal(tag.textContent, '@page { size: A5 portrait; margin: 10mm; }');
+});
+
+test('printer availability indicator updates across available, offline, missing, none, and error states', async () => {
+  const authSrc = source('public/js/auth.js');
+  const htmlSrc = source('public/index.html');
+  assert.match(htmlSrc, /id="settings-printer-status"/);
+  assert.match(htmlSrc, /id="settings-print-mode"/);
+  assert.match(htmlSrc, /value="76mm"/);
+  assert.match(htmlSrc, /value="a5"/);
+  assert.match(htmlSrc, /value="a4"/);
+
+  const loadSlice = authSrc.slice(authSrc.indexOf('export async function loadPrinters('), authSrc.indexOf('// Paper preview in Settings'));
+  const runAvail = async ({ ok = true, status = 200, payload, saved = '', mode = 'auto', width = '80mm', overrideVal = null }) => {
+    const els = {
+      'settings-printer': { disabled: true, innerHTML: '', value: '', dataset: {} },
+      'settings-printer-note': { textContent: '' },
+      'settings-printer-status': { textContent: '', dataset: {} },
+      'settings-print-mode': { value: mode },
+      'settings-paper-width': { value: width },
+    };
+    const S = { shopSettings: { printer_name: saved, print_mode: mode, receipt_paper_width: width } };
+    const escHtml = v => String(v ?? '');
+    const fetch = async () => ({ ok, status, json: async () => payload });
+    const ctx = vm.createContext({ document: { getElementById: id => els[id] || null }, S, escHtml, fetch });
+    vm.runInContext(loadSlice.replace(/export /g, ''), ctx);
+    await vm.runInContext('loadPrinters()', ctx);
+    if (ok && payload?.printers?.length) {
+      const m = [...els['settings-printer'].innerHTML.matchAll(/<option value="([^"]*)"([^>]*)>/g)];
+      const sel = m.find(x => x[2].includes('selected'));
+      els['settings-printer'].value = overrideVal ?? (sel ? sel[1] : '');
+      vm.runInContext('updatePrinterAvailabilityUi()', ctx);
+    }
+    return els['settings-printer-status'];
+  };
+
+  const down = await runAvail({ ok: false, status: 502, payload: { error: 'spooler down' } });
+  assert.equal(down.dataset.state, 'error');
+  const empty = await runAvail({ payload: { printers: [] } });
+  assert.equal(empty.dataset.state, 'none');
+  const online = await runAvail({
+    saved: 'EPSON TM-T82',
+    payload: { printers: [{ name: 'EPSON TM-T82', port: 'USB001', isDefault: true, offline: false, kind: 'thermal', kindLabel: 'Thermal / ESC-POS' }] },
+  });
+  assert.equal(online.dataset.state, 'available');
+  assert.match(online.textContent, /Available/);
+  const offline = await runAvail({
+    saved: 'POS-58',
+    payload: { printers: [{ name: 'POS-58', port: 'USB001', isDefault: true, offline: true, kind: 'thermal', kindLabel: 'Thermal / ESC-POS' }] },
+  });
+  assert.equal(offline.dataset.state, 'offline');
+  assert.match(offline.textContent, /Offline/);
+  const gone = await runAvail({
+    saved: 'OLD-POS',
+    payload: { printers: [{ name: 'HP LaserJet', port: 'WSD', isDefault: true, offline: false, kind: 'standard', kindLabel: 'Desktop / Standard' }] },
+  });
+  assert.equal(gone.dataset.state, 'missing');
+
+  // Spooler stopped must mark physical printers error/offline, never available
+  const spDown = await runAvail({
+    saved: 'POS-58',
+    payload: {
+      spoolerRunning: false,
+      printers: [{ name: 'POS-58', port: 'USB002', isDefault: true, offline: true, kind: 'thermal', kindLabel: 'Thermal / ESC-POS', offlineReason: 'Not connected (Spooler stopped)', spoolerRunning: false }],
+    },
+  });
+  assert.equal(spDown.dataset.state, 'error');
+  assert.match(spDown.textContent, /Offline/);
+
+  // Auto options exist cleanly on Paper format and Item rows doesn't clip
+  assert.match(htmlSrc, /id="settings-paper-width"[\s\S]*?<option value="auto">/);
+  assert.match(htmlSrc, /id="settings-item-rows"[\s\S]*?<option value="auto">Auto \(fit 1 line\)<\/option>/);
+  assert.match(authSrc, /export function startPrinterMonitor\(/);
+
+  // Silent real-time poll updates availability without wiping a dirty pick
+  let pollPass = 0;
+  const pollEls = {
+    'settings-printer': { disabled: true, innerHTML: '', value: '', dataset: {} },
+    'settings-printer-note': { textContent: '' },
+    'settings-printer-status': { textContent: '', dataset: {} },
+    'settings-print-mode': { value: 'auto' },
+    'settings-paper-width': { value: 'auto' },
+  };
+  const pollPayloads = [
+    { spoolerRunning: true, printers: [{ name: 'POS-58', port: 'USB002', isDefault: true, offline: true, kind: 'thermal', suggestedWidth: '58mm', recommendedMode: 'escpos', offlineReason: 'USB printer not connected' }] },
+    { spoolerRunning: true, printers: [{ name: 'POS-58', port: 'USB002', isDefault: true, offline: false, kind: 'thermal', suggestedWidth: '58mm', recommendedMode: 'escpos', offlineReason: '' }, { name: 'Canon G3010', port: 'USB003', isDefault: false, offline: false, kind: 'standard', suggestedWidth: 'a4', recommendedMode: 'browser' }] },
+  ];
+  const pollCtx = vm.createContext({
+    document: { getElementById: id => pollEls[id] || null },
+    S: { shopSettings: { printer_name: 'POS-58', print_mode: 'auto', receipt_paper_width: 'auto' } },
+    escHtml: v => String(v ?? ''),
+    fetch: async () => ({ ok: true, status: 200, json: async () => pollPayloads[pollPass++] }),
+  });
+  vm.runInContext(loadSlice.replace(/export /g, ''), pollCtx);
+  await vm.runInContext('loadPrinters()', pollCtx);
+  assert.equal(pollEls['settings-printer-status'].dataset.state, 'offline');
+  assert.match(pollEls['settings-printer-status'].textContent, /USB printer not connected/);
+  pollEls['settings-printer'].value = 'POS-58';
+  pollEls['settings-printer'].dataset.dirty = '1';
+  await vm.runInContext('loadPrinters({ silent: true })', pollCtx);
+  assert.equal(pollEls['settings-printer'].value, 'POS-58');
+  assert.equal(pollEls['settings-printer-status'].dataset.state, 'available');
+  assert.match(pollEls['settings-printer-status'].textContent, /Direct Thermal \(ESC\/POS\)/);
+
+  // Automatic keeps unplugged POS-58 instead of jumping to virtual OneNote (Desktop)
+  const virtCheck = await runAvail({
+    saved: '',
+    payload: {
+      spoolerRunning: false,
+      printers: [
+        { name: 'OneNote (Desktop)', port: 'nul:', driver: 'OneNote', isDefault: false, offline: true, kind: 'virtual', spoolerRunning: false },
+        { name: 'POS-58', port: 'USB002', driver: 'POS-58', isDefault: true, offline: true, kind: 'thermal', offlineReason: 'Not connected (Spooler stopped)', spoolerRunning: false },
+      ],
+    },
+  });
+  assert.equal(virtCheck.dataset.state, 'error');
+  assert.match(virtCheck.textContent, /Offline/);
+
+  // openSettingsModal opens the modal before calling startPrinterMonitor
+  const openFn = authSrc.slice(authSrc.indexOf('export function openSettingsModal('), authSrc.indexOf('let printerMonitorTimer'));
+  assert.ok(openFn.indexOf("openModal('modal-settings')") < openFn.indexOf('startPrinterMonitor()'),
+    'startPrinterMonitor must run after openModal opens #modal-settings');
+
+  // Removed printer is removed from <select> DOM even if select holds focus, and
+  // defers cleanly while popup open without getting stuck on a stale _renderedSig
+  let remPass = 0;
+  const remEls = {
+    'settings-printer': { disabled: true, innerHTML: '', value: '', dataset: {} },
+    'settings-printer-note': { textContent: '' },
+    'settings-printer-status': { textContent: '', dataset: {} },
+    'settings-print-mode': { value: 'auto' },
+    'settings-paper-width': { value: 'auto' },
+  };
+  const remPayloads = [
+    { spoolerRunning: true, printers: [
+      { name: 'POS-58', port: 'USB002', isDefault: true, offline: true, kind: 'thermal', suggestedWidth: '58mm', recommendedMode: 'escpos' },
+      { name: 'Xprinter XP-58', port: 'USB001', isDefault: false, offline: true, kind: 'thermal', suggestedWidth: '58mm', recommendedMode: 'escpos' },
+    ] },
+    { spoolerRunning: true, printers: [
+      { name: 'POS-58', port: 'USB002', isDefault: true, offline: true, kind: 'thermal', suggestedWidth: '58mm', recommendedMode: 'escpos' },
+    ] },
+    { spoolerRunning: true, printers: [
+      { name: 'POS-58', port: 'USB002', isDefault: true, offline: true, kind: 'thermal', suggestedWidth: '58mm', recommendedMode: 'escpos' },
+    ] },
+  ];
+  const remDoc = { activeElement: remEls['settings-printer'], getElementById: id => remEls[id] || null };
+  const remCtx = vm.createContext({
+    document: remDoc,
+    S: { shopSettings: { printer_name: '', print_mode: 'auto', receipt_paper_width: 'auto' } },
+    escHtml: v => String(v ?? ''),
+    fetch: async () => ({ ok: true, status: 200, json: async () => remPayloads[remPass++] }),
+  });
+  vm.runInContext(loadSlice.replace(/export /g, ''), remCtx);
+  await vm.runInContext('loadPrinters()', remCtx);
+  assert.match(remEls['settings-printer'].innerHTML, /Xprinter XP-58/);
+  remEls['settings-printer'].dataset.open = '1';
+  await vm.runInContext('loadPrinters({ silent: true })', remCtx);
+  assert.match(remEls['settings-printer'].innerHTML, /Xprinter XP-58/, 'deferred while dropdown popup open');
+  remEls['settings-printer'].dataset.open = '';
+  await vm.runInContext('loadPrinters({ silent: true })', remCtx);
+  assert.doesNotMatch(remEls['settings-printer'].innerHTML, /Xprinter XP-58/, 'removed printer clears after popup closes even when select keeps focus');
 });
 
 // The picker's fallback is a hand copy of defaultPrinter() in src/printer.js:
@@ -2531,7 +2793,7 @@ test('sidebar badges, uniform inventory toolbar, and revamped settings structure
   assert.match(html, /class="tools-btn-group"/);
   assert.doesNotMatch(auth, /fill="#1e293b"/, 'fallback QR SVG avoids murky dark box');
   for (const id of [
-    'settings-profile-summary', 'settings-markup-preview',
+    'settings-profile-summary',
     'staff-pin-status-chip', 'staff-recovery-chip', 'staff-count-chip',
     'printing-width-badge', 'settings-sync-meta', 'data-backup-summary',
   ]) {

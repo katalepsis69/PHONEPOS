@@ -35,27 +35,36 @@ function ensureSyncTables(db) {
 }
 
 function getShopId(db) {
-  const row = db.prepare("SELECT value FROM shop_settings WHERE key = ?").get(SHOP_ID_KEY);
+  const row = prep(db, "SELECT value FROM shop_settings WHERE key = ?").get(SHOP_ID_KEY);
   return row ? row.value : null;
 }
 
 function getSyncUrl(db) {
   const env = envSyncUrl();
   if (env) return env;
-  const row = db.prepare("SELECT value FROM shop_settings WHERE key = 'sync_url'").get();
+  const row = prep(db, "SELECT value FROM shop_settings WHERE key = 'sync_url'").get();
   return row ? row.value.trim() : '';
 }
 
 function getSyncToken(db) {
   if (process.env.SYNC_TOKEN) return process.env.SYNC_TOKEN;
-  const row = db.prepare("SELECT value FROM shop_settings WHERE key = 'sync_token'").get();
+  const row = prep(db, "SELECT value FROM shop_settings WHERE key = 'sync_token'").get();
   return row ? row.value.trim() : '';
+}
+
+const syncStmtCache = new WeakMap();
+function prep(db, sql) {
+  let m = syncStmtCache.get(db);
+  if (!m) { m = new Map(); syncStmtCache.set(db, m); }
+  let stmt = m.get(sql);
+  if (!stmt) { stmt = db.prepare(sql); m.set(sql, stmt); }
+  return stmt;
 }
 
 // Enqueue inside the caller's transaction: the row snapshot rides the same
 // COMMIT/ROLLBACK as the write it mirrors.
 function enqueue(db, table, localId, payload) {
-  db.prepare(`
+  prep(db, `
     INSERT INTO sync_outbox (table_name, local_id, payload, created_at)
     VALUES (?, ?, ?, ?)
   `).run(table, localId, JSON.stringify(payload), new Date().toISOString());
@@ -72,7 +81,7 @@ function enqueueDelete(db, table, localId) {
 }
 function enqueueRow(db, table, localId) {
   if (!ALLOWED_SYNC_TABLES.has(table)) throw new Error(`Sync table not allowed: ${table}`);
-  const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(localId);
+  const row = prep(db, `SELECT * FROM ${table} WHERE id = ?`).get(localId);
   if (row) enqueue(db, table, localId, row);
 }
 // customer_profiles keys on customer_name, not id, so the mirror uses the
@@ -81,7 +90,7 @@ function enqueueRow(db, table, localId) {
 function enqueueCustomerProfile(db, customerName) {
   // Folded, not COLLATE NOCASE: a diacritic name re-cased must still find its
   // profile row (NOCASE folds ASCII only).
-  const row = db.prepare(`SELECT rowid AS id, customer_name, credit_limit, phone, created_at, updated_at FROM customer_profiles WHERE ${foldSql(db, 'customer_name')} = ?`).get(foldName(customerName));
+  const row = prep(db, `SELECT rowid AS id, customer_name, credit_limit, phone, created_at, updated_at FROM customer_profiles WHERE ${foldSql(db, 'customer_name')} = ?`).get(foldName(customerName));
   if (row) enqueue(db, 'customer_profiles', Number(row.id), row);
 }
 
@@ -142,7 +151,7 @@ function quarantineIds(db, ids) {
 // KEY) is acked so a poison command cannot retry on every drain forever; the
 // refusal is logged where an operator can see it.
 // A transient failure (SQLITE_BUSY, disk full) stays un-acked and retries.
-const COMMAND_REFUSED = /not found|must be|insufficient|too small|constraint failed|required/i;
+const COMMAND_REFUSED = /not found|must be|insufficient|too small|constraint failed|required|cannot be negative|already assigned|duplicate sku|unknown store profile|op_id too long|no rows to import|exceeds maximum/i;
 
 function applyCloudCommands(db, commands) {
   if (!Array.isArray(commands) || commands.length === 0) return [];
@@ -168,7 +177,7 @@ function applyCloudCommands(db, commands) {
         // every row's stock instead of replaying.
         importInventory(db, Array.isArray(p.rows) ? p.rows : [], {
           actor: { type: 'manager', id: null, name: 'Cloud Manager' },
-        }, { op_id: opId, auto_price: p.auto_price === true });
+        }, { op_id: opId, atomic: true });
         ackedIds.push(cmd.id);
       } else {
         // A kind this workstation does not know is version skew, not a
@@ -197,7 +206,7 @@ function applyCloudCommands(db, commands) {
 
 async function ackAndFlushCommands(db, url, token, shopId, appliedIds, batch = 50) {
   if (!appliedIds.length) return;
-  const rows = db.prepare(
+  const rows = prep(db,
     'SELECT id, table_name, local_id, payload FROM sync_outbox WHERE synced_at IS NULL ORDER BY id LIMIT ?'
   ).all(batch);
   const events = [];
@@ -213,7 +222,7 @@ async function ackAndFlushCommands(db, url, token, shopId, appliedIds, batch = 5
   const ack = await res.json().catch(() => ({}));
   const acked = new Set(ack.ok_ids || []);
   if (acked.size > 0) {
-    const mark = db.prepare('UPDATE sync_outbox SET synced_at = ? WHERE id = ?');
+    const mark = prep(db, 'UPDATE sync_outbox SET synced_at = ? WHERE id = ?');
     const now = new Date().toISOString();
     db.exec('BEGIN');
     try {
@@ -235,27 +244,37 @@ function backfillMirror(db) {
   let queued = 0;
   const recent = "datetime('now', '-30 days')";
   const add = (table, sql) => {
-    for (const r of db.prepare(sql).all()) {
+    for (const r of prep(db, sql).all()) {
       enqueueRow(db, table, Number(r.id));
       queued++;
     }
   };
-  add('inventory', 'SELECT id FROM inventory');
-  add('sales', `SELECT id FROM sales WHERE datetime(created_at) >= ${recent}`);
-  add('sale_items', `SELECT id FROM sale_items WHERE sale_id IN (SELECT id FROM sales WHERE datetime(created_at) >= ${recent})`);
-  add('stock_movements', `SELECT id FROM stock_movements WHERE datetime(created_at) >= ${recent}`);
-  add('credit_payments', `SELECT id FROM credit_payments WHERE datetime(created_at) >= ${recent}`);
-  add('warranty_returns', `SELECT id FROM warranty_returns WHERE datetime(created_at) >= ${recent}`);
-  add('shifts', `SELECT id FROM shifts WHERE datetime(opened_at) >= ${recent}`);
-  add('day_reconciliations', `SELECT id FROM day_reconciliations WHERE datetime(created_at) >= ${recent}`);
-  add('cash_adjustments', `SELECT id FROM cash_adjustments WHERE datetime(created_at) >= ${recent}`);
-  // Both joined the sync whitelist on 2026-11-13; without them a first pair
-  // (or re-pair) misses every pre-pair expense and repair ticket (11-15 #63).
-  add('expenses', `SELECT id FROM expenses WHERE datetime(created_at) >= ${recent}`);
-  add('repairs', `SELECT id FROM repairs WHERE datetime(created_at) >= ${recent}`);
-  for (const r of db.prepare('SELECT customer_name FROM customer_profiles').all()) {
-    enqueueCustomerProfile(db, r.customer_name);
-    queued++;
+  // Atomic savepoint: nests inside an open transaction or turns thousands of
+  // individual outbox inserts into one commit on initial cloud pairing.
+  const sp = `sync_bf_${Date.now().toString(36)}`;
+  db.exec(`SAVEPOINT ${sp}`);
+  try {
+    add('inventory', 'SELECT id FROM inventory');
+    add('sales', `SELECT id FROM sales WHERE datetime(created_at) >= ${recent}`);
+    add('sale_items', `SELECT id FROM sale_items WHERE sale_id IN (SELECT id FROM sales WHERE datetime(created_at) >= ${recent})`);
+    add('stock_movements', `SELECT id FROM stock_movements WHERE datetime(created_at) >= ${recent}`);
+    add('credit_payments', `SELECT id FROM credit_payments WHERE datetime(created_at) >= ${recent}`);
+    add('warranty_returns', `SELECT id FROM warranty_returns WHERE datetime(created_at) >= ${recent}`);
+    add('shifts', `SELECT id FROM shifts WHERE datetime(opened_at) >= ${recent}`);
+    add('day_reconciliations', `SELECT id FROM day_reconciliations WHERE datetime(created_at) >= ${recent}`);
+    add('cash_adjustments', `SELECT id FROM cash_adjustments WHERE datetime(created_at) >= ${recent}`);
+    // Both joined the sync whitelist on 2026-11-13; without them a first pair
+    // (or re-pair) misses every pre-pair expense and repair ticket (11-15 #63).
+    add('expenses', `SELECT id FROM expenses WHERE datetime(created_at) >= ${recent}`);
+    add('repairs', `SELECT id FROM repairs WHERE datetime(created_at) >= ${recent}`);
+    for (const r of prep(db, 'SELECT customer_name FROM customer_profiles').all()) {
+      enqueueCustomerProfile(db, r.customer_name);
+      queued++;
+    }
+    db.exec(`RELEASE ${sp}`);
+  } catch (err) {
+    try { db.exec(`ROLLBACK TO ${sp}`); db.exec(`RELEASE ${sp}`); } catch (_) {}
+    throw err;
   }
   return { queued };
 }
@@ -283,7 +302,8 @@ async function drainOutbox(db, { batch = 50 } = {}) {
   // would stall forever against a host that can never be the real cloud.
   // Loopback plain-HTTP stays allowed, matching the cloud server's own bind
   // policy for local development.
-  const parsed = new URL(url);
+  let parsed;
+  try { parsed = new URL(url); } catch (_) { throw new Error('SYNC_URL invalid: must be a valid URL'); }
   const loopbackHttp = parsed.protocol === 'http:' &&
     ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
   if (!loopbackHttp) {
@@ -293,7 +313,7 @@ async function drainOutbox(db, { batch = 50 } = {}) {
   if (!shopId) return { skipped: true, reason: 'no shop_id' };
 
   const token = getSyncToken(db);
-  const rows = db.prepare(
+  const rows = prep(db,
     'SELECT id, table_name, local_id, payload FROM sync_outbox WHERE synced_at IS NULL ORDER BY id LIMIT ?'
   ).all(batch);
   if (rows.length === 0) {
@@ -352,8 +372,8 @@ async function drainOutbox(db, { batch = 50 } = {}) {
   const rejectedIds = new Set((Array.isArray(ack.rejected) ? ack.rejected : [])
     .map(rj => rj && rj.outbox_id).filter(Boolean));
 
-  const mark = db.prepare('UPDATE sync_outbox SET synced_at = ? WHERE id = ?');
-  const drop = db.prepare('DELETE FROM sync_outbox WHERE id = ?');
+  const mark = prep(db, 'UPDATE sync_outbox SET synced_at = ? WHERE id = ?');
+  const drop = prep(db, 'DELETE FROM sync_outbox WHERE id = ?');
   const now = new Date().toISOString();
   let marked = 0;
   let quarantined = 0;
@@ -389,17 +409,19 @@ function getSyncStatus(db) {
   if (!url) {
     return { state: 'local', pending: 0, synced: 0, total: 0, url_configured: false, last_synced_at: null, pending_rows: [] };
   }
-  const pending = db.prepare('SELECT COUNT(*) AS c FROM sync_outbox WHERE synced_at IS NULL').get().c;
-  const total = db.prepare('SELECT COUNT(*) AS c FROM sync_outbox').get().c;
-  const lastRow = db.prepare('SELECT synced_at FROM sync_outbox WHERE synced_at IS NOT NULL ORDER BY id DESC LIMIT 1').get();
+  const counts = prep(db,
+    'SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END), 0) AS pending FROM sync_outbox'
+  ).get();
+  const total = Number(counts.total) || 0;
+  const pending = Number(counts.pending) || 0;
+  const lastRow = prep(db, 'SELECT synced_at FROM sync_outbox WHERE synced_at IS NOT NULL ORDER BY id DESC LIMIT 1').get();
   const synced = total - pending;
   let state;
-  if (!url) state = 'local';
-  else if (pending === 0) state = 'synced';
+  if (pending === 0) state = 'synced';
   else if (synced === 0 && pending > 0) state = 'attention';
   else state = 'syncing';
-  const pendingRows = db.prepare('SELECT id, table_name, local_id, created_at FROM sync_outbox WHERE synced_at IS NULL ORDER BY id DESC LIMIT 20').all();
-  return { state, pending, synced, total, url_configured: Boolean(url), last_synced_at: lastRow ? lastRow.synced_at : null, pending_rows: pendingRows };
+  const pendingRows = prep(db, 'SELECT id, table_name, local_id, created_at FROM sync_outbox WHERE synced_at IS NULL ORDER BY id DESC LIMIT 20').all();
+  return { state, pending, synced, total, url_configured: true, last_synced_at: lastRow ? lastRow.synced_at : null, pending_rows: pendingRows };
 }
 
 module.exports = { ensureSyncTables, getShopId, getSyncUrl, getSyncToken, enqueue, enqueueRow, enqueueCustomerProfile, enqueueDelete, drainOutbox, getSyncStatus, backfillMirror, applyCloudCommands, setSyncLogSink };

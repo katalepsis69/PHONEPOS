@@ -32,6 +32,10 @@ const _state = {
     gcash_number: PLACEHOLDER_SHOP.number,
     gcash_qr_url: '',
     receipt_paper_width: '80mm',
+    print_mode: 'auto',
+    receipt_template: 'standard',
+    receipt_item_rows: 'auto',
+    printer_name: '',
     warranty_days: '7',
     warranty_policy_text: '7 Days Test Warranty for LCDs & Batteries. Physical crack, flex tear, water damage, or removed warranty seal voids warranty.',
     shop_footer_note: 'Thank you for your business! Please keep this receipt for warranty claims.'
@@ -65,6 +69,7 @@ const _state = {
   confirmInited: false,
   inputResolveFn: null,
   inputInited: false,
+  setupProfileResolveFn: null,
   lastFocusedEl: null,
   // Stack of open dialogs [{ id, prevFocus }] — Escape closes only the top
   // layer, everything beneath the top layer is made inert, and focus is

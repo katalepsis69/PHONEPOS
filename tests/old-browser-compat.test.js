@@ -158,6 +158,56 @@ test('syncAppInert sets DOM inert attribute and blurs focus trapped in inert con
   assert.strictEqual(app.inert, true);
   assert.ok(app.attrs.has('inert'), 'inert attribute synced for Edge < 102 CSS rule');
   assert.strictEqual(blurred, true, 'active element inside inert container blurred');
+
+  // When login-gate (z=85) sits above an open modal-update (z=80), modal-update
+  // goes inert and initModalFocusGuard must not hijack Tab into it.
+  let hijacked = false;
+  const modalUpdate = attrs({ id: 'modal-update', hidden: false });
+  const btn = { offsetParent: {}, focus() { hijacked = true; } };
+  modalUpdate.querySelectorAll = () => [btn];
+  modalUpdate.contains = () => false;
+  const listeners = {};
+  const ctx2 = vm.createContext({
+    S: { modalStack: [{ id: 'modal-update', prevFocus: null }] },
+    modalTrapInited: false,
+    document: {
+      body: {},
+      activeElement: { id: 'login-pin', closest: () => null },
+      querySelector: sel => (sel === '.app' ? app : (sel === '.modal-backdrop:not(.hidden)' ? modalUpdate : null)),
+      querySelectorAll: sel => (sel.startsWith('.modal-backdrop') ? [modalUpdate] : []),
+      getElementById: id => (id === 'login-gate' ? gate : (id === 'modal-update' ? modalUpdate : null)),
+      addEventListener: (ev, fn) => { listeners[ev] = fn; }
+    }
+  });
+  const trapStart = ui.indexOf('function initModalFocusGuard()');
+  const trapEnd = ui.indexOf('export function openModal(');
+  vm.runInContext(ui.slice(trapStart, trapEnd) + '\n' + fnCode, ctx2);
+  ctx2.syncAppInert();
+  assert.strictEqual(modalUpdate.inert, true, 'underlying modal marked inert while higher gate is open');
+  ctx2.initModalFocusGuard();
+  let prevented = false;
+  listeners.keydown({ key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.strictEqual(hijacked, false, 'Tab focus must not be pulled into inert modal behind gate');
+  assert.strictEqual(prevented, false);
+});
+
+test('runtime theme tokens, license chips, and full-screen overlays avoid un-fallback color-mix and dvh', () => {
+  const theme = fs.readFileSync(path.join(root, 'public', 'js', 'theme.js'), 'utf8');
+  assert.doesNotMatch(theme, /color-mix\(/, 'theme.js must compute hex/rgba tokens directly for Edge 92');
+
+  const auth = fs.readFileSync(path.join(root, 'public', 'js', 'auth.js'), 'utf8');
+  const chipMatch = auth.match(/const LICENSE_CHIP_STYLES = \{([\s\S]*?)\};/);
+  assert.ok(chipMatch);
+  for (const line of chipMatch[1].split(/\r?\n/)) {
+    if (line.includes('color-mix(')) {
+      assert.match(line, /border-color:var\(--line\);border-color:color-mix\(/, 'color-mix border-color needs plain fallback');
+    }
+  }
+
+  const backoffice = fs.readFileSync(path.join(root, 'public', 'js', 'views', 'backoffice.js'), 'utf8');
+  for (const m of backoffice.matchAll(/.{0,40}100dvh/g)) {
+    assert.match(m[0], /min-height:\s*100vh;\s*min-height:\s*100dvh/, 'every 100dvh in backoffice overlays needs 100vh fallback');
+  }
 });
 
 test('api.js polyfills missing crypto.randomUUID and opens login gate on unauthenticated 401', async () => {
@@ -210,4 +260,43 @@ test('api.js polyfills missing crypto.randomUUID and opens login gate on unauthe
   overlayHidden['pin-setup-overlay'] = false;
   await ctx.window.fetch('/api/inventory');
   assert.strictEqual(gateCalls.length, 1);
+
+  // Even without crypto.getRandomValues (very old / restricted environments), randomUUID still polyfills.
+  const bareCrypto = {};
+  const ctxBare = vm.createContext({
+    S,
+    Headers: class {},
+    Date,
+    Math,
+    crypto: bareCrypto,
+    checkLicenseStatus: async () => {},
+    clearSession: () => {},
+    renderLoginGate: async () => {},
+    document: { getElementById: () => null },
+    window: { fetch: async () => ({ status: 200 }) }
+  });
+  vm.runInContext(apiSrc, ctxBare);
+  assert.match(bareCrypto.randomUUID(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
+test('compat-css strips gradient `in oklab` and cloud UI keeps vh fallbacks and safe clipboard helper', () => {
+  const { compatTransform } = require('../scripts/compat-css');
+  const gradOut = compatTransform('.badge{--tw-gradient-position:to top right in oklab;background-image:linear-gradient(var(--tw-gradient-stops))}');
+  assert.doesNotMatch(gradOut, /\bin\s+oklab\b/, 'in oklab interpolation must be stripped for Edge 92');
+  const built = fs.readFileSync(path.join(root, 'public', 'tailwind.build.css'), 'utf8');
+  assert.doesNotMatch(built, /--tw-gradient-position:[^;}]*\bin\s+oklab\b/, 'compiled tailwind gradient positions must not contain in oklab');
+
+  const cloudHtml = fs.readFileSync(path.join(root, 'cloud', 'public', 'index.html'), 'utf8');
+  for (const m of cloudHtml.matchAll(/[\s\S]{0,60}\d+dvh/g)) {
+    assert.match(m[0], /-(?:height):\s*\d+vh;\s*(?:min-|max-)?height:\s*\d+dvh/, 'cloud HTML dvh must have vh fallback');
+  }
+
+  const cloudApp = fs.readFileSync(path.join(root, 'cloud', 'public', 'app.js'), 'utf8');
+  const afterHelper = cloudApp.slice(cloudApp.indexOf('async function copyPairingCode'));
+  assert.doesNotMatch(afterHelper, /navigator\.clipboard\.writeText\(/, 'cloud app must route clipboard writes through copyTextSafe');
+
+  for (const rel of ['public/js/main.js', 'public/js/auth.js', 'public/js/views/inventory.js', 'public/js/views/pos.js', 'public/js/views/backoffice.js']) {
+    const src = fs.readFileSync(path.join(root, rel), 'utf8');
+    assert.doesNotMatch(src, /navigator\.clipboard\.writeText\(/, `${rel} must route clipboard writes through copyTextSafe`);
+  }
 });

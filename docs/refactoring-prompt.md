@@ -1,8 +1,9 @@
 # Refactoring Pass Prompt (v5)
 
-[v5, 2026-11-16, supersedes v4 of 2026-11-12/14 (which superseded v3 and v2). v5 refreshes
-the baseline to v1.4 (772 tests across 59 test files) and protects the low-end performance
-optimizations, Edge 92 compatibility shims, and 5 Must-Have features. Companion:
+[v5, refreshed 2026-12-12, supersedes v4 of 2026-11-12/14 (which superseded v3 and v2).
+Refreshes the baseline to v1.6 + Pass 2 remediation + deep perf/bug hardening (828 tests across 61 test files) and protects the low-end
+performance optimizations, Edge 92 compatibility shims, 5 Must-Have features, profile
+lanes, and uninstall/reset paths. Companion:
 docs/code-audit-prompt.md (v10) governs find-and-report audits and
 docs/perf-optimization-prompt.md (v1) governs low-end hardware and Edge 92 optimization passes.
 Refactoring is dispatched by the techparts-pass skill (.agents/skills/techparts-pass/SKILL.md)
@@ -20,7 +21,7 @@ In-scope code: src/ (except db.js), cloud/ (server.js and its manager app), and
 tests/ (the *.test.js files and helper.js; the gate is node --test). cloud/ is in
 scope because behavioral tests exist for it (tests/cloud-hardening.test.js spawns a real
 cloud process and tests/remediation-final.test.js runs live server tests).
-src/updater.js is in scope (728 lines now, cohesive); note the hard constraints in
+src/updater.js is in scope (698 lines now, cohesive); note the hard constraints in
 MUST-PRESERVE: scripts/publish-release.ps1 rewrites CURRENT_VERSION by regex, and
 defaultUpdateStagingDir / buildApplyScript own the --service schtasks handoff.
 OUT of scope: public/ (its tests are worse than static greps: seven files, including
@@ -42,11 +43,9 @@ pass.
 
 BASELINE RITUAL (first, no exceptions)
 1. The gates are fixed for this project; do not re-detect them:
-   - Suite: npm test (node --test tests/*.test.js). Measured 2026-11-16 at 81a31fe with the
-     uncommitted Low-End Optimization, Edge 92 Compatibility, Table Density/Chart,
-     Must-Have Bundle, 11-15 remediation, and 2026-11-16 audit fixes in the tree:
-     772 tests, 771 pass + 1 skipped (the env-gated sync soak, skips by design without
-     SYNC_SOAK=1), 0 fail, about 22 seconds across 59 test files. There is no JS compile step in dev; npm run build:css rebuilds
+   - Suite: npm test (node --test tests/*.test.js). Measured 2026-12-12 after #74-#95 remediation on top of 7c25b90:
+     828 tests, 827 pass + 1 skipped (the env-gated sync soak, skips by design without
+     SYNC_SOAK=1), 0 fail, about 32 seconds across 61 test files. There is no JS compile step in dev; npm run build:css rebuilds
      public/tailwind.build.css (via @tailwindcss/cli plus scripts/compat-css.js for
      Edge 92) after style changes, and the suite is the main automated gate. node --check
      on touched files is a fair extra, nothing more. npm run verify:exe and npm run
@@ -54,7 +53,7 @@ BASELINE RITUAL (first, no exceptions)
      publish-release.ps1, batch entry points, and installer/TechPartsPOS.iss.
 2. Run the gate. Record the exact result INCLUDING failures. IDENTICAL before and
    after means the same set of pass and fail, not all-green. Pre-existing reds:
-   none known (772 tests, 771 pass + 1 gated skip, 0 fail on 2026-11-16 at 81a31fe). A new red is a
+   none known (828 tests, 827 pass + 1 gated skip, 0 fail on 2026-12-12). A new red is a
    stop condition, not a baseline entry. A hung run is a rerun, not a regression.
    always take helper.js's serverTest, because the default dbPath resolves to the real
    data/shop.db (src/server.js:278) and sendRaw is only patched by the harness. If you find a
@@ -181,8 +180,8 @@ MUST-PRESERVE INVARIANTS
   both :startnew and :restore when serviceMode is true; the node.exe dev guard in
   src/updater.js is what keeps tests from replacing a real binary; GET
   /api/system/update/check, GET /api/system/update/progress, and POST
-  /api/system/update/apply share exact licenseExempt (src/server.js:455) and
-  sessionExempt (src/server.js:477) entries (apply is NOT sessionExempt) and must be kept
+  /api/system/update/apply share exact licenseExempt (src/server.js:521) and
+  sessionExempt (src/server.js:543) entries (apply is NOT sessionExempt) and must be kept
   in sync; the release pipeline uploads TechPartsPOS-Setup-<ver>.exe, TechPartsPOS.exe,
   and TechPartsPOS.exe.sha256 (no portable .zip); updater.js matches TechPartsPOS.exe and
   digestUrlFor appends .sha256 for digestMatches (verified before staging). Keep both
@@ -196,18 +195,18 @@ MUST-PRESERVE INVARIANTS
   survives; when in doubt, report instead of restructure.
 
 PRIORITY INSPECTION ORDER
-1. God files: src/server.js (2477 lines: about 75 routes, lifecycle, launcher IPC, print
-   wiring, static serving, the instance lock and the update routes in one file) and
-   cloud-deploy/server.js (1929 lines, byte-identical to cloud/server.js at
+1. God files: src/server.js (2874 lines: about 75+ routes, lifecycle, launcher IPC, print
+   wiring, static serving, the instance lock, uninstall/reset, and update routes in one file) and
+   cloud-deploy/server.js (2103 lines, byte-identical to cloud/server.js at
    measurement). Assess honestly; extract cohesive route groups or lifecycle seams
    only when it does not create parallel structures. The largest single block inside
    src/server.js is the route chain itself: split by resource (inventory, sales, auth,
    system), never by arbitrary line number, and remember that the session and license
    exempt lists must travel with their routes. In public/, the four biggest files are
-   auth.js (2591), backoffice.js (2213), views/inventory.js (1822) and pos.js (1689):
-   out of scope, but report them as the honest candidates they are. src/printer.js (974)
-   and src/updater.js (728) are newer and cohesive; expect few candidates there. src/db.js
-   (474) is out of scope, and src/auth.js (398) is small and clean.
+   auth.js (2679), backoffice.js (2774), views/inventory.js (2329) and pos.js (1734):
+   out of scope, but report them as the honest candidates they are. src/printer.js (1043)
+   and src/updater.js (698) are newer and cohesive; expect few candidates there. src/db.js
+   (485) is out of scope, and src/auth.js (350) is small and clean.
 2. Long functions (>40 lines, deep nesting), exempting mechanical blocks as above.
 3. Duplicated blocks NOT in the protected list. One known REPORT-only case: slip
    formatting exists twice by design (src/printer.js and public/js/receipts.js);

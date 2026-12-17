@@ -85,6 +85,18 @@ test('backdrop dismissal of the confirmation dialog resolves cancellation', () =
   assert.equal(settled, false);
 });
 
+test('backdrop dismissal of the first-run store profile modal resolves null', () => {
+  const src = read('public/js/ui.js');
+  const code = src.slice(src.indexOf('export function closeModal('), src.indexOf('// The id of the topmost'));
+  let settled = 'pending';
+  const S = { modalStack: [{ id: 'modal-setup-profile', prevFocus: null }], setupProfileResolveFn(v) { settled = v; } };
+  const ctx = vm.createContext({ S, syncAppInert() {}, clearModalSlip() {}, document: { getElementById: () => ({ classList: { add() {} } }) } });
+  vm.runInContext(code.replace('export ', ''), ctx);
+  ctx.closeModal('modal-setup-profile');
+  assert.equal(settled, null);
+  assert.equal(S.setupProfileResolveFn, null);
+});
+
 test('top-parts "show all" toggle is wired to the panel that contains the button', () => {
   const src = read('public/js/views/backoffice.js');
   const code = src.slice(src.indexOf('function wireDashboardControls()'), src.indexOf('export async function loadDashboardData('));

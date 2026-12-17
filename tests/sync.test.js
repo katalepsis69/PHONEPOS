@@ -8,7 +8,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { initDb } = require('../src/db');
 const { createSale } = require('../src/sales');
 const { deleteInventoryItem } = require('../src/inventory');
-const { drainOutbox, getShopId, ensureSyncTables, applyCloudCommands, setSyncLogSink } = require('../src/sync');
+const { drainOutbox, getShopId, getSyncStatus, ensureSyncTables, applyCloudCommands, setSyncLogSink } = require('../src/sync');
 
 function tmpDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-test-'));
@@ -726,6 +726,66 @@ test('backfill covers expenses and repairs over the same 30-day window', () => {
     assert.deepEqual(exp, ['Rent'], 'the recent expense backfills, the 40-day-old one does not');
     assert.deepEqual(rep, ['R-NEW'], 'the recent repair backfills, the 40-day-old one does not');
   } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('applyCloudCommands quarantines oversized op_id, empty import, and money-limit poison errors', async () => {
+  const { db, dir } = tmpDb();
+  const bodies = [];
+  const server = require('node:http').createServer((req, res) => {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      bodies.push(JSON.parse(body));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ok_ids: [], commands: [
+        { id: 41, op_id: 'k'.repeat(70), kind: 'adjust_stock', payload: { id: 1, delta: 1 } },
+        { id: 42, kind: 'import_inventory', payload: { rows: [] } }
+      ] }));
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  try {
+    db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('sync_url', ?)").run(`http://127.0.0.1:${server.address().port}`);
+    await drainOutbox(db);
+    const acked = (bodies.find(b => Array.isArray(b.ack_command_ids)) || {}).ack_command_ids || [];
+    assert.ok(acked.includes(41), 'oversized op_id command acked instead of looping');
+    assert.ok(acked.includes(42), 'empty import command acked instead of looping');
+  } finally {
+    server.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('getSyncStatus aggregates pending/total accurately and drainOutbox rejects invalid SYNC_URL cleanly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-status-'));
+  const db = initDb(path.join(dir, 'shop.db'));
+  const prevUrl = process.env.SYNC_URL;
+  try {
+    assert.equal(getSyncStatus(db).state, 'local');
+    db.prepare('DELETE FROM sync_outbox').run();
+    db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('sync_url', 'http://127.0.0.1:19999')").run();
+    assert.deepEqual(
+      (({ state, pending, synced, total }) => ({ state, pending, synced, total }))(getSyncStatus(db)),
+      { state: 'synced', pending: 0, synced: 0, total: 0 }
+    );
+    db.prepare("INSERT INTO sync_outbox (table_name, local_id, payload, created_at) VALUES ('inventory', 1, '{}', '2026-01-01T00:00:00Z')").run();
+    assert.equal(getSyncStatus(db).state, 'attention');
+    db.prepare("INSERT INTO sync_outbox (table_name, local_id, payload, created_at, synced_at) VALUES ('inventory', 2, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')").run();
+    const st = getSyncStatus(db);
+    assert.equal(st.state, 'syncing');
+    assert.equal(st.total, 2);
+    assert.equal(st.pending, 1);
+    assert.equal(st.synced, 1);
+
+    process.env.SYNC_URL = 'not a valid url';
+    await assert.rejects(() => drainOutbox(db), /SYNC_URL invalid: must be a valid URL/);
+  } finally {
+    if (prevUrl === undefined) delete process.env.SYNC_URL;
+    else process.env.SYNC_URL = prevUrl;
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

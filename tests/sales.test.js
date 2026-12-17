@@ -621,3 +621,34 @@ dbTest('demo reset wipes expenses and repairs and tombstones them, atomically wi
   assert.ok(tombs.includes('repairs'), 'the repair deletion reaches the mirror');
   assert.ok(db.prepare('SELECT COUNT(*) c FROM inventory').get().c > 0, 'the reseed landed in the same transaction');
 });
+
+dbTest('voidSale on fractional item with replacement RMA leaves exact rounded stock', (db) => {
+  const { voidSale } = require('../src/sales');
+  const { createWarrantyReturn } = require('../src/returns');
+  const part = createInventoryItem(db, {
+    item_name: 'Solder Wire', category: 'Consumables', uom: 'm',
+    allow_fractional: 1, price_retail: 50, stock_quantity: 0.4
+  });
+  const replacement = createInventoryItem(db, {
+    item_name: 'Solder Wire B', category: 'Consumables', uom: 'm',
+    allow_fractional: 1, price_retail: 50, stock_quantity: 0.2
+  });
+  const sale = createSale(db, {
+    customer_name: 'Frac Void', payment_method: 'cash',
+    items: [{ inventory_id: part.id, quantity: 0.3 }], amount_paid: 15
+  });
+  assert.strictEqual(getInventoryItem(db, part.id).stock_quantity, 0.1);
+  // Swap 0.1 unit using replacement (allowed by voidSale) so restoreQty = 0.3 - 0.1 = 0.2 (float dust without rounding)
+  createWarrantyReturn(db, {
+    sale_id: sale.id, sale_item_id: sale.items[0].id,
+    quantity: 0.1, return_type: 'replacement', replacement_inventory_id: replacement.id
+  }, { actor: { type: 'manager', name: 'Boss' }, elevated: true });
+  voidSale(db, sale.id, 'Customer cancelled rest', { actor: { type: 'manager', name: 'Boss' }, elevated: true });
+  assert.strictEqual(getInventoryItem(db, part.id).stock_quantity, 0.3);
+  assert.strictEqual(getInventoryItem(db, replacement.id).stock_quantity, 0.2);
+  const fullSale = createSale(db, {
+    customer_name: 'Next Buyer', payment_method: 'cash',
+    items: [{ inventory_id: part.id, quantity: 0.3 }], amount_paid: 15
+  });
+  assert.ok(fullSale.id, 'exact 0.3 stock must satisfy follow-up 0.3 sale');
+});

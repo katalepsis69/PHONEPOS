@@ -492,7 +492,7 @@ Both routes stay reachable while the trial is expired so a locked workstation
 can still be updated.
 
 ### `POST /api/system/uninstall`
-Manager-only (`session.type !== 'staff'`), manager-elevated, and requires the manager PIN in the request body (`{ "pin": "...", "confirm": true }`). On packaged/installed builds, stops and removes the `TechPartsPOS-Server` scheduled task, runs the Windows uninstaller when present, and removes all shop data, backups, and logs.
+Manager-only (`session.type !== 'staff'`), manager-elevated, and requires the manager PIN in the request body (`{ "pin": "...", "confirm": true }`). When invoked in development mode (`node.exe`), returns `200 { success: false, runningInDev: true, message }`. On packaged/installed builds, saves a pre-uninstall safety backup to Desktop (`TechPartsPOS-Backup`) first and returns `backup_path` before stopping and removing the `TechPartsPOS-Server` scheduled task, running the Windows uninstaller when present, and removing all shop data, backups, and logs.
 
 ### `POST /api/system/reset-everything`
 Manager-only (`session.type !== 'staff'`), manager-elevated, and requires the manager PIN in the request body (`{ "pin": "...", "confirm": true }`). Wipes all shop data, staff, settings, and local backups, resetting the database to a clean factory state while preserving license/trial state.
@@ -536,11 +536,12 @@ separate read-only report token.
 | GET | `/api/inventory` | session | List/search parts (cost columns stripped for staff) |
 | POST | `/api/inventory` | elevated | Create a part |
 | POST | `/api/inventory/import` | elevated +PIN | CSV import, idempotent by `op_id` |
-| POST | `/api/inventory/bulk-edit` | elevated +PIN | Bulk price/markup/field/archive edit, idempotent by `op_id` |
+| POST | `/api/inventory/bulk-edit` | elevated +PIN | Bulk price, field, delete, or archive edit, idempotent by `op_id` |
 | POST | `/api/inventory/seed-starter` | elevated +PIN | Seed the starter catalog |
 | GET | `/api/inventory/barcode/:code` | session | Barcode/SKU lookup (programmatic-only; the POS resolves scans against its catalog copy) |
 | GET | `/api/inventory/reorder` | session | Supplier reorder sheet over a trailing window (`days` 1-90; costs stripped for staff) |
 | POST | `/api/inventory/:id/adjust-stock` | elevated | Stock adjustment, idempotent by `op_id` |
+| POST | `/api/inventory/receive` | elevated | Batched supplier stock receive |
 | GET | `/api/inventory/:id/movements` | session | Stock movement ledger for one part |
 | POST | `/api/inventory/:id/(archive\|unarchive)` | elevated | Archive or restore a part |
 | PUT | `/api/inventory/:id` | elevated | Update a part (409 on a duplicate SKU) |
@@ -550,7 +551,7 @@ separate read-only report token.
 | GET | `/api/sales/:id` | session | One sale with items |
 | POST | `/api/sales/:id/void` | elevated | Void a sale (refuses after refunds or settlement) |
 | POST | `/api/sales/:id/reprint` | session | Audited reprint marker |
-| POST | `/api/sales/:id/returns` | session | Record a warranty return/RMA |
+| POST | `/api/sales/:id/returns` | elevated | Record a warranty return/RMA |
 | GET | `/api/returns` | session | List warranty returns |
 | GET | `/api/returns/:id` | session | One return with details |
 | GET | `/api/shifts` | session | List shifts (display lanes) |
@@ -576,6 +577,12 @@ separate read-only report token.
 | GET | `/api/dashboard` | elevated | Dashboard KPIs and ranges |
 | POST | `/api/reconcile/close-day` | elevated +PIN | Day close |
 | GET | `/api/reconcile/:date` | elevated | Reconciliation detail for one date |
+| GET | `/api/repairs` | session | List/search repair tickets (`status`, `search`) |
+| POST | `/api/repairs` | session | Upsert repair ticket by `ref_code` |
+| PATCH | `/api/repairs/:id` | session | Update repair ticket status/details |
+| GET | `/api/expenses` | elevated | List operating expenses (`from`, `to`) |
+| POST | `/api/expenses` | elevated +PIN | Record an operating expense |
+| DELETE | `/api/expenses/:id` | elevated | Delete an operating expense (tombstoned to cloud mirror) |
 | POST | `/api/backup` | elevated | Take a database backup now |
 | GET | `/api/backup/list` | elevated | List snapshots with sizes and ages |
 | GET | `/api/backup/download` | elevated +PIN | Download a verified snapshot (USB copy; `file` param or newest) |
@@ -623,6 +630,7 @@ Anything else under `/api/` answers `404 {"error":"Endpoint not found"}`.
 | GET | `/api/overview` | manager session | Shops, row counts, backup age |
 | GET | `/api/standing` | manager session | Outstanding utang, debtor list, inventory value |
 | GET | `/api/rows` | manager session | Mirror rows per table (capped at 500) |
+| GET | `/api/sale` | manager session | One synced sale plus all of its line items from the mirror |
 | GET | `/api/analytics` | manager session | Period analytics over the mirror |
 | GET | `/api/reorder` | manager session | Low-stock reorder list over a trailing window (`days` 1-90) |
 | GET | `/api/dead-stock` | manager session | Stocked items with no sales in the window |

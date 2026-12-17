@@ -10,7 +10,9 @@ const { enqueueRow } = require('./sync');
 function bucketsFor(db, whereSql, params) {
   const byMethod = db.prepare(`
     SELECT CASE WHEN payment_method = 'credit' THEN 'cash' ELSE payment_method END AS payment_method,
-      COALESCE(SUM(amount_paid - change_amount), 0) AS collected, COUNT(*) AS count
+      COALESCE(SUM(amount_paid - change_amount), 0) AS collected,
+      COALESCE(SUM(total_amount), 0) AS gross,
+      COUNT(*) AS count
     FROM sales WHERE voided = 0 AND ${whereSql}
     -- GROUP BY the expression, not the column: the column keeps a separate
     -- credit group whose row then relabels itself 'cash' below and OVERWRITES
@@ -18,7 +20,11 @@ function bucketsFor(db, whereSql, params) {
     GROUP BY CASE WHEN payment_method = 'credit' THEN 'cash' ELSE payment_method END
   `).all(...params);
   const buckets = {};
-  for (const row of byMethod) buckets[row.payment_method] = { collected: money(row.collected), count: row.count };
+  let grossRaw = 0;
+  for (const row of byMethod) {
+    buckets[row.payment_method] = { collected: money(row.collected), count: row.count };
+    grossRaw += Number(row.gross || 0);
+  }
   const settlements = db.prepare(`
     SELECT payment_method, COALESCE(SUM(amount_paid), 0) AS collected, COUNT(*) AS count
     FROM credit_payments WHERE ${whereSql}
@@ -48,7 +54,7 @@ function bucketsFor(db, whereSql, params) {
   }
   const refundTotal = money(db.prepare(`SELECT COALESCE(SUM(refund_amount), 0) AS s FROM warranty_returns WHERE return_type = 'cash_refund' AND ${whereSql}`).get(...params).s);
   const voidCount = db.prepare(`SELECT COUNT(*) AS c FROM sales WHERE voided = 1 AND ${whereSql}`).get(...params).c;
-  const grossSales = money(db.prepare(`SELECT COALESCE(SUM(total_amount), 0) AS s FROM sales WHERE voided = 0 AND ${whereSql}`).get(...params).s);
+  const grossSales = money(grossRaw);
   const expectedCash = money((buckets.cash ? buckets.cash.collected : 0) - refundTotal);
   return { buckets, refund_total: refundTotal, void_count: voidCount, gross_sales: grossSales, expected_cash: expectedCash };
 }

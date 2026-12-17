@@ -345,8 +345,25 @@ function authenticateShop(req, claimedShopId) {
   }
   return null;
 }
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const rawK = trimmed.slice(0, eq).trim();
+    const rawV = trimmed.slice(eq + 1).trim();
+    let k = rawK;
+    let v = rawV;
+    try { k = decodeURIComponent(rawK); } catch (_) {}
+    try { v = decodeURIComponent(rawV); } catch (_) {}
+    out[k] = v;
+  }
+  return out;
+}
+
 function authorizedManager(req) {
-  const cookies = Object.fromEntries(String(req.headers.cookie || '').split(';').map(v => v.trim().split('=').map(decodeURIComponent)).filter(v => v.length === 2));
+  const cookies = parseCookies(req);
   // Header support keeps older manager tabs functional during deployment; the
   // current app uses only the HttpOnly cookie and never puts it in an SSE URL.
   const h = cookies.manager_session || req.headers['x-manager-session'] || '';
@@ -526,8 +543,15 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
   if (TRUST_TLS_PROXY) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  const url = new URL(req.url, 'http://localhost');
-  const p = url.pathname;
+  let url;
+  let p;
+  try {
+    url = new URL(req.url, 'http://localhost');
+    p = url.pathname;
+  } catch (_) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Bad Request');
+  }
 
   try {
     // --- shop sync endpoint ---
@@ -818,7 +842,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (p === '/api/logout' && req.method === 'POST') {
-      const cookies = Object.fromEntries(String(req.headers.cookie || '').split(';').map(v => v.trim().split('=').map(decodeURIComponent)).filter(v => v.length === 2));
+      const cookies = parseCookies(req);
       if (cookies.manager_session) managerSessions.delete(cookies.manager_session);
       res.setHeader('Set-Cookie', `manager_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${TRUST_TLS_PROXY ? '; Secure' : ''}`);
       return json(res, 200, { ok: true });
@@ -907,9 +931,11 @@ const server = http.createServer(async (req, res) => {
 
       if (p === '/api/overview') {
         const shops = db.prepare(`SELECT shop_id, COALESCE(shop_name, shop_id) AS shop_name, COALESCE(business_type, 'hybrid') AS business_type, first_seen, last_seen FROM shops WHERE store_id = ? OR (? = 'default' AND (store_id IS NULL OR store_id = '')) ORDER BY last_seen DESC`).all(session.storeId, session.storeId);
-        const rows = {};
-        for (const s of shops) {
-          rows[s.shop_id] = db.prepare('SELECT table_name, COUNT(*) n FROM shop_rows WHERE shop_id = ? GROUP BY table_name').all(s.shop_id);
+        const rows = Object.fromEntries(shops.map(s => [s.shop_id, []]));
+        const ovFilter = getStoreShopFilter(session.storeId, null, 'r');
+        for (const r of db.prepare(`SELECT r.shop_id, r.table_name, COUNT(*) n FROM shop_rows r WHERE 1=1${ovFilter.clause} GROUP BY r.shop_id, r.table_name`).all(...ovFilter.params)) {
+          if (!rows[r.shop_id]) rows[r.shop_id] = [];
+          rows[r.shop_id].push({ table_name: r.table_name, n: r.n });
         }
         const pendingCmdRows = db.prepare(`
           SELECT c.id, c.shop_id, c.kind, c.payload_json, c.created_at
@@ -1051,18 +1077,11 @@ const server = http.createServer(async (req, res) => {
         });
         // Mirror-wide counts scoped to each shop's active business_type unless hybrid.
         const shopProfiles = getStoreShopProfiles(session.storeId);
-        const filterH = getStoreShopFilter(session.storeId, shop, 'h');
         const invRows = db.prepare(`
-          SELECT r.shop_id, r.row_json, (es.inv_id IS NOT NULL) AS ever_stocked
+          SELECT r.shop_id, r.row_json
           FROM shop_rows r
-          LEFT JOIN (
-            SELECT DISTINCT h.shop_id, CAST(json_extract(h.row_json,'$.inventory_id') AS INTEGER) AS inv_id
-            FROM shop_rows h
-            WHERE h.table_name IN ('stock_movements', 'sale_items')${filterH.clause}
-              AND json_extract(h.row_json,'$.inventory_id') IS NOT NULL
-          ) es ON es.shop_id = r.shop_id AND es.inv_id = r.local_id
           WHERE r.table_name = 'inventory'${filter.clause}
-        `).all(...filterH.params, ...filter.params);
+        `).all(...filter.params);
         let retailValue = 0, costValue = 0, invTypes = 0, partsStock = 0, lowStock = 0;
         for (const r of invRows) {
           let item;
@@ -1386,6 +1405,7 @@ const server = http.createServer(async (req, res) => {
         });
 
         const shopProfiles = getStoreShopProfiles(session.storeId);
+        const filterWr = getStoreShopFilter(session.storeId, shop, 'wr');
         const tops = db.prepare(`
           SELECT i.shop_id,
                  MAX(CAST(json_extract(i.row_json,'$.item_name') AS TEXT)) AS item_name,
@@ -1397,62 +1417,43 @@ const server = http.createServer(async (req, res) => {
                  MAX(COALESCE(CAST(json_extract(inv_d.row_json,'$.allow_fractional') AS INTEGER), 0)) AS allow_fractional,
                  MAX(json_extract(inv_d.row_json,'$.profile')) AS profile,
                  -- Per-line parity with src/analytics.js getProductPerformance:
-                 -- net units and net revenue clamp at zero per LINE, refunds are
-                 -- all-time per sale_item (no window), zero subtotal allocates
-                 -- zero, and profit subtracts the NET units' cost plus the
-                 -- replacement part's cost.
-                 SUM(MAX(0, CAST(json_extract(i.row_json,'$.quantity') AS REAL) - COALESCE((
-                   SELECT SUM(CASE WHEN json_extract(wr.row_json,'$.return_type') != 'replacement'
-                     THEN CAST(json_extract(wr.row_json,'$.quantity') AS REAL) ELSE 0 END)
-                   FROM shop_rows wr
-                   WHERE wr.table_name = 'warranty_returns' AND wr.shop_id = i.shop_id
-                     AND CAST(json_extract(wr.row_json,'$.sale_item_id') AS INTEGER) = i.local_id
-                 ), 0))) AS units,
+                 -- pre-aggregate warranty_returns once per (shop_id, sale_item_id)
+                 -- instead of running 5 correlated scans per line item.
+                 SUM(MAX(0, CAST(json_extract(i.row_json,'$.quantity') AS REAL) - COALESCE(wr_agg.ret_qty, 0))) AS units,
                  SUM(MAX(0.0, (CASE WHEN COALESCE(${num('s','subtotal')}, 0) > 0
                    THEN ${num('i','total_price')} * (1.0 * ${num('s','total_amount')} / ${num('s','subtotal')})
-                   ELSE 0.0 END) - COALESCE((
-                   SELECT SUM(${num('wr','refund_amount')})
-                   FROM shop_rows wr
-                   WHERE wr.table_name = 'warranty_returns' AND wr.shop_id = i.shop_id
-                     AND CAST(json_extract(wr.row_json,'$.sale_item_id') AS INTEGER) = i.local_id
-                 ), 0.0))) AS revenue,
+                   ELSE 0.0 END) - COALESCE(wr_agg.refund_sum, 0.0))) AS revenue,
                  SUM(MAX(0.0, (CASE WHEN COALESCE(${num('s','subtotal')}, 0) > 0
                    THEN ${num('i','total_price')} * (1.0 * ${num('s','total_amount')} / ${num('s','subtotal')})
-                   ELSE 0.0 END) - COALESCE((
-                   SELECT SUM(${num('wr','refund_amount')})
-                   FROM shop_rows wr
-                   WHERE wr.table_name = 'warranty_returns' AND wr.shop_id = i.shop_id
-                     AND CAST(json_extract(wr.row_json,'$.sale_item_id') AS INTEGER) = i.local_id
-                 ), 0.0))
-                   - (MAX(0, CAST(json_extract(i.row_json,'$.quantity') AS REAL) - COALESCE((
-                   SELECT SUM(CASE WHEN json_extract(wr.row_json,'$.return_type') != 'replacement'
-                     THEN CAST(json_extract(wr.row_json,'$.quantity') AS REAL) ELSE 0 END)
-                   FROM shop_rows wr
-                   WHERE wr.table_name = 'warranty_returns' AND wr.shop_id = i.shop_id
-                     AND CAST(json_extract(wr.row_json,'$.sale_item_id') AS INTEGER) = i.local_id
-                 ), 0)) * ${num('i','unit_cost')})
-                   - COALESCE((
-                     -- Per-line, inside the SUM: a subquery outside an aggregate
-                     -- correlates with an arbitrary row of the group.
-                     SELECT SUM(CAST(json_extract(wr.row_json,'$.quantity') AS REAL) * COALESCE(CAST(json_extract(inv.row_json,'$.cost_price') AS REAL), 0.0))
-                     FROM shop_rows wr
-                     LEFT JOIN shop_rows inv ON inv.table_name = 'inventory' AND inv.shop_id = wr.shop_id
-                       AND inv.local_id = CAST(json_extract(wr.row_json,'$.replacement_inventory_id') AS INTEGER)
-                     WHERE wr.table_name = 'warranty_returns' AND wr.shop_id = i.shop_id
-                       AND CAST(json_extract(wr.row_json,'$.sale_item_id') AS INTEGER) = i.local_id
-                       AND json_extract(wr.row_json,'$.return_type') = 'replacement'
-                   ), 0.0)) AS profit
+                   ELSE 0.0 END) - COALESCE(wr_agg.refund_sum, 0.0))
+                   - (MAX(0, CAST(json_extract(i.row_json,'$.quantity') AS REAL) - COALESCE(wr_agg.ret_qty, 0)) * ${num('i','unit_cost')})
+                   - COALESCE(wr_agg.rep_cost, 0.0)) AS profit
           FROM shop_rows i
           JOIN shop_rows s ON s.table_name = 'sales' AND s.shop_id = i.shop_id
             AND s.local_id = CAST(json_extract(i.row_json,'$.sale_id') AS INTEGER)
           LEFT JOIN shop_rows inv_d ON inv_d.table_name = 'inventory' AND inv_d.shop_id = i.shop_id
             AND inv_d.local_id = CAST(json_extract(i.row_json,'$.inventory_id') AS INTEGER)
-          WHERE i.table_name = 'sale_items' AND json_extract(i.row_json,'$.inventory_id') IS NOT NULL${filterI.clause}
+          LEFT JOIN (
+            SELECT wr.shop_id,
+                   CAST(json_extract(wr.row_json,'$.sale_item_id') AS INTEGER) AS sale_item_id,
+                   SUM(CASE WHEN json_extract(wr.row_json,'$.return_type') != 'replacement'
+                     THEN CAST(json_extract(wr.row_json,'$.quantity') AS REAL) ELSE 0 END) AS ret_qty,
+                   SUM(COALESCE(${num('wr','refund_amount')}, 0.0)) AS refund_sum,
+                   SUM(CASE WHEN json_extract(wr.row_json,'$.return_type') = 'replacement'
+                     THEN CAST(json_extract(wr.row_json,'$.quantity') AS REAL) * COALESCE(${num('inv','cost_price')}, 0.0)
+                     ELSE 0.0 END) AS rep_cost
+            FROM shop_rows wr
+            LEFT JOIN shop_rows inv ON inv.table_name = 'inventory' AND inv.shop_id = wr.shop_id
+              AND inv.local_id = CAST(json_extract(wr.row_json,'$.replacement_inventory_id') AS INTEGER)
+            WHERE wr.table_name = 'warranty_returns'${filterWr.clause}
+            GROUP BY wr.shop_id, sale_item_id
+          ) wr_agg ON wr_agg.shop_id = i.shop_id AND wr_agg.sale_item_id = i.local_id
+          WHERE i.table_name = 'sale_items' AND json_extract(i.row_json,'$.item_type') = 'part'${filterI.clause}
             AND COALESCE(CAST(json_extract(s.row_json,'$.voided') AS INTEGER), 0) = 0
             AND ${inWindow('s', from, to)}
           GROUP BY i.shop_id, json_extract(i.row_json,'$.inventory_id')
           ORDER BY revenue DESC
-        `).all(...filterI.params)
+        `).all(...filterWr.params, ...filterI.params)
           .filter(p => {
             const lane = shopProfiles.get(p.shop_id) || 'hybrid';
             if (lane === 'hybrid') return true;
@@ -1676,7 +1677,7 @@ const server = http.createServer(async (req, res) => {
         const reason = String(body.reason || 'receive').trim().slice(0, 40) || 'receive';
         const note = String(body.note || 'Added from Cloud').trim().slice(0, 200);
         const opId = typeof body.op_id === 'string' && body.op_id.trim()
-          ? body.op_id.trim().slice(0, 120)
+          ? body.op_id.trim().slice(0, 64)
           : `cloud-adj-${crypto.randomUUID()}`;
 
         const storeShops = db.prepare(`SELECT shop_id FROM shops WHERE store_id = ? OR (? = 'default' AND (store_id IS NULL OR store_id = '')) ORDER BY last_seen DESC`).all(session.storeId, session.storeId).map(s => s.shop_id);
@@ -1744,7 +1745,7 @@ const server = http.createServer(async (req, res) => {
           return json(res, 400, { error: 'rows must be an array of 1 to 2000 items' });
         }
         const opId = typeof body.op_id === 'string' && body.op_id.trim()
-          ? body.op_id.trim().slice(0, 120)
+          ? body.op_id.trim().slice(0, 64)
           : `cloud-imp-${crypto.randomUUID()}`;
 
         const storeShops = db.prepare(`SELECT shop_id FROM shops WHERE store_id = ? OR (? = 'default' AND (store_id IS NULL OR store_id = '')) ORDER BY last_seen DESC`).all(session.storeId, session.storeId).map(s => s.shop_id);
@@ -1806,9 +1807,8 @@ const server = http.createServer(async (req, res) => {
               });
             }
 
-            // Missing price columns ride as blank + auto_price so the register
-            // applies its own markup (or keeps the stored price). Materializing
-            // them as 0 zeroed costs and quoted technician customers retail.
+            // Missing price columns ride as blank so the register keeps stored
+            // prices on existing items instead of zeroing them out.
             const costProvided = raw.cost_price !== undefined && raw.cost_price !== '' && Number(raw.cost_price) >= 0;
             const cost = costProvided ? Math.max(0, Number(raw.cost_price)) : 0;
             const retailProvided = raw.price_retail !== undefined && raw.price_retail !== '' && Number(raw.price_retail) >= 0;
@@ -1855,9 +1855,9 @@ const server = http.createServer(async (req, res) => {
               if (uom) d.uom = uom;
               if (hasFracFlag) d.allow_fractional = allowFrac ? 1 : 0;
               if (sheetProfile) d.profile = sheetProfile;
-              if (cost > 0) d.cost_price = cost;
-              if (retail > 0) d.price_retail = retail;
-              if (tech > 0) d.price_technician = tech;
+              if (costProvided) d.cost_price = cost;
+              if (retailProvided) d.price_retail = retail;
+              if (techProvided) d.price_technician = tech;
               if (hasMinAlert) d.min_stock_alert = minAlert;
               if (sku) d.sku_barcode = sku;
               if (supplier) d.supplier = supplier;
@@ -1897,7 +1897,7 @@ const server = http.createServer(async (req, res) => {
           }
           if (cleanRows.length > 0) {
             db.prepare('INSERT INTO cloud_commands (shop_id, op_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
-              .run(targetShopId, opId, 'import_inventory', JSON.stringify({ rows: cleanRows, auto_price: true }), now);
+              .run(targetShopId, opId, 'import_inventory', JSON.stringify({ rows: cleanRows }), now);
           }
           db.exec('COMMIT');
         } catch (err) {
@@ -1913,10 +1913,11 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/dead-stock') {
         const period = url.searchParams.get('period');
         const days = ['day', '7d', '30d'].includes(period) ? { day: 1, '7d': 7, '30d': 30 }[period] : 30;
-        const since = `date('now',${TZ_MODIFIER},'-${days - 1} days')`;
+        const sinceDay = db.prepare(`SELECT date('now',${TZ_MODIFIER},'-${days - 1} days') AS d`).get().d;
         const today = db.prepare(`SELECT date('now',${TZ_MODIFIER}) AS d`).get().d;
         const shop = url.searchParams.get('shop');
         const filter = getStoreShopFilter(session.storeId, shop, 'r');
+        const filterSi = getStoreShopFilter(session.storeId, shop, 'si');
         const shopProfiles = getStoreShopProfiles(session.storeId);
         const lastSold = new Map(db.prepare(`
           SELECT si.shop_id, CAST(json_extract(si.row_json,'$.inventory_id') AS INTEGER) AS inv_id,
@@ -1924,19 +1925,10 @@ const server = http.createServer(async (req, res) => {
           FROM shop_rows si
           JOIN shop_rows s ON s.table_name = 'sales' AND s.shop_id = si.shop_id
             AND s.local_id = CAST(json_extract(si.row_json,'$.sale_id') AS INTEGER)
-          WHERE si.table_name = 'sale_items' AND json_extract(si.row_json,'$.inventory_id') IS NOT NULL
+          WHERE si.table_name = 'sale_items' AND json_extract(si.row_json,'$.inventory_id') IS NOT NULL${filterSi.clause}
             AND COALESCE(CAST(json_extract(s.row_json,'$.voided') AS INTEGER), 0) = 0
           GROUP BY si.shop_id, inv_id
-        `).all().map(r => [`${r.shop_id}:${r.inv_id}`, r.last_day]));
-        const soldInWindow = new Set(db.prepare(`
-          SELECT DISTINCT si.shop_id || ':' || CAST(json_extract(si.row_json,'$.inventory_id') AS INTEGER) AS key
-          FROM shop_rows si
-          JOIN shop_rows s ON s.table_name = 'sales' AND s.shop_id = si.shop_id
-            AND s.local_id = CAST(json_extract(si.row_json,'$.sale_id') AS INTEGER)
-          WHERE si.table_name = 'sale_items' AND json_extract(si.row_json,'$.inventory_id') IS NOT NULL
-            AND COALESCE(CAST(json_extract(s.row_json,'$.voided') AS INTEGER), 0) = 0
-            AND date(json_extract(s.row_json,'$.created_at'),${TZ_MODIFIER}) >= ${since}
-        `).all().map(r => r.key));
+        `).all(...filterSi.params).map(r => [`${r.shop_id}:${r.inv_id}`, r.last_day]));
         const rows = db.prepare(`
           SELECT r.shop_id,
                  CAST(json_extract(r.row_json,'$.id') AS INTEGER) AS id,
@@ -1956,7 +1948,10 @@ const server = http.createServer(async (req, res) => {
             AND CAST(json_extract(r.row_json,'$.stock_quantity') AS REAL) > 0
         `).all(...filter.params);
         const dead = rows
-          .filter(r => !soldInWindow.has(`${r.shop_id}:${r.id}`) && itemVisibleInProfile(r, shopProfiles.get(r.shop_id) || 'hybrid'))
+          .filter(r => {
+            const last = lastSold.get(`${r.shop_id}:${r.id}`);
+            return !(last && last >= sinceDay) && itemVisibleInProfile(r, shopProfiles.get(r.shop_id) || 'hybrid');
+          })
           .map(r => {
             const stockedSince = r.stocked_at || today;
             const last = lastSold.get(`${r.shop_id}:${r.id}`) || stockedSince;

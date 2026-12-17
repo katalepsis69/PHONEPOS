@@ -4,17 +4,40 @@ All notable changes to TechParts POS and Phone Repair Management System are docu
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
-## [v1.6] - 2026-12-07
+## [v1.7] - 2026-12-17
 
 ### Highlights & Changes
 <!-- AUTO-GENERATED:START -->
-- Documentation: Updated interface text for "..." (README.md, docs/API_REFERENCE.md, docs/audit-2026-11-27.md)
-- Counter UI: Updated interface text for "inv.download_template", "Hybrid (All Active)", "PC & Electronics" (public/index.html, public/js/i18n.js, public/js/main.js, public/js/views/backoffice.js and 1 more)
-- Security & Licensing: Updated markupPct, updateShopBrandUi, updateStoreMarkupPreview (public/js/auth.js)
-- Inventory & Import: Updated interface text for "Delete permanently", "Choose & Download Template", "Close" (public/js/importer.js, public/js/views/inventory.js, src/inventory.js)
-- Reports & Analytics: Updated getExpectedCash (src/analytics.js)
-- Server & Database: Updated voidSale, /api/system/uninstall, /api/system/reset-everything (src/sales.js, src/server.js)
-- Quality & Tests: Updated test coverage for matchHeaders accepts Item, Count, Stocks, and Retail Pric aliases; parseCsv auto-detects semicolon/tab delimiters and strips UTF-8 BOM; parseXlsx handles namespace prefixes and strips phonetic rPh text (tests/importer.test.js, tests/profile-lanes.test.js, tests/remediation-final.test.js, tests/server.test.js and 3 more)
+- Documentation: Updated interface text for "..." (README.md, docs/API_REFERENCE.md, docs/ARCHITECTURE.md, docs/DATABASE_SCHEMA.md and 9 more)
+- Cloud Sync: Updated interface text for "text/plain" (cloud-deploy/public/app.js, cloud-deploy/public/index.html, cloud-deploy/server.js, cloud/public/app.js and 3 more)
+- Security & Licensing: Updated interface text for "standard", "escpos", "false" (docs/SECURITY_AND_LICENSING.md, public/js/auth.js, src/license.js)
+- Build & Release: Updated interface text for "1.7" (installer/TechPartsPOS.iss, package.json, publish.bat, scripts/build-artifacts.js and 5 more)
+- Counter UI: Updated interface text for "inv.import_tt", "Off", "Cancel" (public/index.html, public/js/api.js, public/js/i18n.js, public/js/main.js and 6 more)
+- Inventory & Import: Updated interface text for "${escHtml(sample)}" (public/js/importer.js, public/js/views/inventory.js, src/inventory.js)
+- Thermal Printing: Updated interface text for "thermal-80mm", "escpos", "Connected" (public/js/receipts.js, src/printer.js)
+- Repair Counter (POS): Updated ensureCatalogMaps, lookupBarcode, lookupPartById (public/js/views/pos.js)
+- Reports & Analytics: Updated getReorderList (src/analytics.js)
+- Customer Credit (Utang): Updated getCustomerDetails, settleCustomerCredit, setCustomerCreditLimit (src/credits.js)
+- Server & Database: Updated interface text for "no-cache" (src/db.js, src/expenses.js, src/reconcile.js, src/repairs.js and 4 more)
+- Quality & Tests: Updated test coverage for backdrop dismissal of the first-run store profile modal resolves null; scanning into pos-search-input while typed search text is present strips trailing burst and scans; cloud handles malformed % cookies, zeros prices on import update, and guards refresh races (tests/analytics-parity.test.js, tests/appearance-tones.test.js, tests/audit-regressions.test.js, tests/barcode-scan.test.js and 25 more)
+<!-- AUTO-GENERATED:END -->
+
+## [v1.6] - 2026-12-17
+
+### Highlights & Changes
+<!-- AUTO-GENERATED:START -->
+- Documentation: Updated interface text for "..." (README.md, docs/API_REFERENCE.md, docs/ARCHITECTURE.md, docs/DATABASE_SCHEMA.md and 10 more)
+- Cloud Sync: Updated interface text for "text/plain" (cloud-deploy/public/app.js, cloud-deploy/public/index.html, cloud-deploy/server.js, cloud/public/app.js and 3 more)
+- Security & Licensing: Updated interface text for "standard", "escpos", "false" (docs/SECURITY_AND_LICENSING.md, public/js/auth.js, src/license.js)
+- Build & Release: Updated interface text for "1.6" (installer/TechPartsPOS.iss, package.json, publish.bat, scripts/build-artifacts.js and 5 more)
+- Counter UI: Updated interface text for "inv.download_template", "inv.import_tt", "Off" (public/index.html, public/js/api.js, public/js/i18n.js, public/js/main.js and 6 more)
+- Inventory & Import: Updated interface text for "Delete permanently", "${escHtml(sample)}", "Close" (public/js/importer.js, public/js/views/inventory.js, src/inventory.js)
+- Thermal Printing: Updated interface text for "thermal-80mm", "escpos", "Connected" (public/js/receipts.js, src/printer.js)
+- Repair Counter (POS): Updated ensureCatalogMaps, lookupBarcode, lookupPartById (public/js/views/pos.js)
+- Reports & Analytics: Updated getExpectedCash, getReorderList (src/analytics.js)
+- Customer Credit (Utang): Updated getCustomerDetails, settleCustomerCredit, setCustomerCreditLimit (src/credits.js)
+- Server & Database: Updated interface text for "no-cache" (src/db.js, src/expenses.js, src/reconcile.js, src/repairs.js and 4 more)
+- Quality & Tests: Updated test coverage for backdrop dismissal of the first-run store profile modal resolves null; scanning into pos-search-input while typed search text is present strips trailing burst and scans; cloud handles malformed % cookies, zeros prices on import update, and guards refresh races (tests/analytics-parity.test.js, tests/appearance-tones.test.js, tests/audit-regressions.test.js, tests/barcode-scan.test.js and 27 more)
 <!-- AUTO-GENERATED:END -->
 
 ## [v1.5] - 2026-11-18

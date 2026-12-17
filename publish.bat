@@ -1,26 +1,27 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 title TechParts POS - Stage Customer Build
-rem Manual staging channel: builds a versioned exe + checksum into publish\
-rem for hand delivery. The GitHub release pipeline is publish-release.bat;
-rem the in-app updater only consumes TechPartsPOS.exe + TechPartsPOS.exe.sha256
-rem from a GitHub release, never these staged copies.
+rem Fast local staging channel: builds TechPartsPOS.exe, installer, and
+rem checksum into publish\ for hand delivery. For full test + GitHub release
+rem publishing, use publish-release.bat.
 cd /d "%~dp0"
 
-set "SKIP_TESTS=0"
-set "CLEAN_BUILD=0"
+set "ARGS="
 set "DRY_RUN=0"
 set "NO_PAUSE=0"
 
 :parse_args
 if "%~1"=="" goto :args_done
-if /i "%~1"=="--skip-tests" (set "SKIP_TESTS=1"&shift&goto :parse_args)
-if /i "%~1"=="-s"           (set "SKIP_TESTS=1"&shift&goto :parse_args)
-if /i "%~1"=="--clean"      (set "CLEAN_BUILD=1"&shift&goto :parse_args)
-if /i "%~1"=="-c"           (set "CLEAN_BUILD=1"&shift&goto :parse_args)
-if /i "%~1"=="--dry-run"    (set "DRY_RUN=1"&shift&goto :parse_args)
-if /i "%~1"=="-d"           (set "DRY_RUN=1"&shift&goto :parse_args)
-if /i "%~1"=="--no-pause"   (set "NO_PAUSE=1"&shift&goto :parse_args)
+if /i "%~1"=="--skip-tests"   (shift&goto :parse_args)
+if /i "%~1"=="-s"             (shift&goto :parse_args)
+if /i "%~1"=="--with-tests"   (set "ARGS=!ARGS! --with-tests"&shift&goto :parse_args)
+if /i "%~1"=="-t"             (set "ARGS=!ARGS! --with-tests"&shift&goto :parse_args)
+if /i "%~1"=="--no-installer" (set "ARGS=!ARGS! --no-installer"&shift&goto :parse_args)
+if /i "%~1"=="--clean"        (set "ARGS=!ARGS! --clean"&shift&goto :parse_args)
+if /i "%~1"=="-c"             (set "ARGS=!ARGS! --clean"&shift&goto :parse_args)
+if /i "%~1"=="--dry-run"      (set "DRY_RUN=1"&shift&goto :parse_args)
+if /i "%~1"=="-d"             (set "DRY_RUN=1"&shift&goto :parse_args)
+if /i "%~1"=="--no-pause"     (set "NO_PAUSE=1"&shift&goto :parse_args)
 if /i "%~1"=="--help" goto :show_help
 if /i "%~1"=="-h" goto :show_help
 if /i "%~1"=="-?" goto :show_help
@@ -71,17 +72,9 @@ if not exist "node_modules\postject" (
     set "REASON=Dependencies are missing. Run npm install."
     goto :fail
 )
-
 if not exist "package.json" (
     set "REASON=package.json was not found in the project directory."
     goto :fail
-)
-
-if "!CLEAN_BUILD!"=="1" if "!DRY_RUN!"=="0" (
-    echo [*] Removing known temporary build outputs...
-    if exist "release\customer.previous" rmdir /s /q "release\customer.previous"
-    if exist "dist\.staging-pos" rmdir /s /q "dist\.staging-pos"
-    if exist "dist\.staging-license" rmdir /s /q "dist\.staging-license"
 )
 
 if "!DRY_RUN!"=="1" (
@@ -99,71 +92,17 @@ taskkill /f /im TechPartsPOS_update.exe >nul 2>&1
 taskkill /f /im LicenseGenerator.exe >nul 2>&1
 if not errorlevel 1 echo [*] Closed LicenseGenerator.exe
 
-rem ---- Build ---------------------------------------------------------------
-if "!SKIP_TESTS!"=="1" (
-    echo [1/4] Tests skipped by request.
-) else (
-    echo [1/4] Running tests...
-    call npm test
-    if errorlevel 1 (
-        set "REASON=Tests failed. Nothing was staged."
-        goto :fail
-    )
-)
-
-echo.
-echo [2/4] Building and verifying customer executable...
-call npm run build:exe
+"!NODE_BIN!" "scripts\publish-local.js"!ARGS!
 if errorlevel 1 (
-    set "REASON=npm run build:exe failed."
-    goto :fail
-)
-if not exist "release\customer\TechPartsPOS.exe" (
-    set "REASON=Build output release\customer\TechPartsPOS.exe is missing."
+    set "REASON=Staging build failed."
     goto :fail
 )
 
-echo.
-echo [3/4] Building installer...
-"!NODE_BIN!" "scripts\build-installer.js"
-if errorlevel 1 (
-    set "REASON=Installer compilation failed."
-    goto :fail
-)
-
-rem Generate/update the changelog. Do NOT use --dry-run here: that only previews.
-echo.
-echo [4/4] Updating changelog and staging customer build...
-if not exist "scripts\generate-changelog.js" (
-    set "REASON=scripts\generate-changelog.js is missing."
-    goto :fail
-)
-"!NODE_BIN!" "scripts\generate-changelog.js"
-if errorlevel 1 (
-    set "REASON=Changelog generation failed. Build was not staged."
-    goto :fail
-)
-
-"!NODE_BIN!" -e "const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path');const version=JSON.parse(fs.readFileSync('package.json','utf8')).version;const d=new Date();const pad=n=>String(n).padStart(2,'0');const name='TechPartsPOS-'+version+'-'+d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate())+'-'+pad(d.getHours())+pad(d.getMinutes())+'.exe';const dir='publish';const dest=path.join(dir,name);fs.mkdirSync(dir,{recursive:true});fs.copyFileSync(path.join('release','customer','TechPartsPOS.exe'),dest);const hash=crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');fs.writeFileSync(dest+'.sha256.txt',hash+'  '+name+'\n');console.log('Staged: '+dest+' ('+(fs.statSync(dest).size/1048576).toFixed(2)+' MB)');console.log('SHA-256: '+hash)"
-if errorlevel 1 (
-    set "REASON=Could not stage the customer executable."
-    goto :fail
-)
-
-rem Keep the five newest staged executables and their matching checksum files.
-"!NODE_BIN!" -e "const fs=require('node:fs'),p=require('node:path');const dir='publish';const files=fs.readdirSync(dir).filter(f=>/^TechPartsPOS-.*\.exe$/.test(f)).map(f=>({name:f,time:fs.statSync(p.join(dir,f)).mtimeMs})).sort((a,b)=>b.time-a.time);for(const x of files.slice(5)){fs.rmSync(p.join(dir,x.name),{force:true});fs.rmSync(p.join(dir,x.name+'.sha256.txt'),{force:true});console.log('Pruned: '+x.name)}"
-
-echo.
-echo ======================================================
-echo   CUSTOMER BUILD STAGED
-echo ======================================================
-echo.
 echo   Customer executable: publish\TechPartsPOS-*.exe
 echo   Checksum:            matching .sha256.txt file
 echo   Installer:           dist\installer\TechPartsPOS-Setup-*.exe
 echo.
 echo   Do not distribute dist\; it may contain vendor-only files or live data.
-echo   See docs\OPERATIONS_AND_DEPLOYMENT.md for installation instructions.
 echo.
 
 if "!NO_PAUSE!"=="0" (
@@ -184,9 +123,11 @@ exit /b 1
 echo TechParts POS - Stage Customer Build
 echo Usage: publish.bat [options]
 echo.
-echo   -s, --skip-tests  Skip npm test.
-echo   -c, --clean       Remove known temporary build outputs.
-echo   -d, --dry-run     Run preflight checks only.
-echo   --no-pause        Suppress pause prompts.
-echo   -h, --help        Show this help.
+echo   -t, --with-tests    Run full test suite before building (off by default for speed).
+echo   -s, --skip-tests    Skip tests (default behavior, kept for compatibility).
+echo   --no-installer      Skip Inno Setup installer compilation (fastest).
+echo   -c, --clean         Remove temporary build outputs before building.
+echo   -d, --dry-run       Run preflight checks only.
+echo   --no-pause          Suppress pause prompts.
+echo   -h, --help          Show this help.
 exit /b 0

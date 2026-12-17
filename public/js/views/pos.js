@@ -1,6 +1,6 @@
 import { S } from '../state.js';
 import { t } from '../i18n.js';
-import { attachCombo, confirmModal, describeLoadFailure, escHtml, fmtMoney, inputModal, openModal, setCounterText, showToast, updateTablePager } from '../ui.js';
+import { attachCombo, confirmModal, copyTextSafe, describeLoadFailure, escHtml, fmtMoney, inputModal, openModal, setCounterText, showToast, updateTablePager } from '../ui.js';
 import { renderInvBrandFilter, renderPartTypeOptions, itemVisibleInProfile, refreshInventoryBadge, TEMPLATE_BRANDS, TEMPLATE_CATEGORIES } from '../views/inventory.js';
 import { autoPrintSlip, renderClaimStub, renderReceipt, shopIdentityIsPlaceholder } from '../receipts.js';
 import { serializeCartForRecovery, deserializeCartForRecovery } from '../cart-recovery.js';
@@ -52,7 +52,7 @@ export function onCustomerNameInput() {
   if (!nameInput || !badge) return;
 
   const typed = nameInput.value.trim().toLowerCase();
-  const matched = S.allCustomersCache.find(c => c.customer_name.toLowerCase() === typed);
+  const matched = S.allCustomersCache.find(c => String(c.customer_name || '').toLowerCase() === typed);
 
   if (matched) {
     if (matched.customer_phone && phoneInput && !phoneInput.value) {
@@ -97,7 +97,7 @@ export function customerComboboxInit() {
       // first), so focusing the field answers "who owes?".
       const src = ql
         ? S.allCustomersCache.filter(c =>
-          c.customer_name.toLowerCase().includes(ql) ||
+          String(c.customer_name || '').toLowerCase().includes(ql) ||
           String(c.customer_phone || '').includes(ql))
         : S.allCustomersCache;
       return src.slice(0, COMBO_MAX);
@@ -262,22 +262,30 @@ let lastPosFilterKey = '';
 let barcodeMapSource = null;
 let barcodeMapLen = -1;
 let barcodeMap = new Map();
+let partByIdMap = new Map();
 
-function lookupBarcode(code) {
-  const key = String(code || '').trim().toLowerCase();
-  if (!key) return null;
+function ensureCatalogMaps() {
   const catalog = (S.inventoryItems && S.inventoryItems.length) ? S.inventoryItems : (S.posCatalog || []);
   if (catalog !== barcodeMapSource || catalog.length !== barcodeMapLen) {
     barcodeMapSource = catalog;
     barcodeMapLen = catalog.length;
     barcodeMap = new Map();
+    partByIdMap = new Map();
     for (const it of catalog) {
-      if (it?.sku_barcode) {
+      if (!it) continue;
+      if (it.id != null) partByIdMap.set(it.id, it);
+      if (it.sku_barcode) {
         const k = it.sku_barcode.toLowerCase();
         if (!barcodeMap.has(k)) barcodeMap.set(k, it);
       }
     }
   }
+}
+
+function lookupBarcode(code) {
+  const key = String(code || '').trim().toLowerCase();
+  if (!key) return null;
+  ensureCatalogMaps();
   const hit = barcodeMap.get(key) || null;
   if (!hit) return null;
   const mode = (typeof S !== 'undefined' && S.shopSettings?.business_type) || 'hybrid';
@@ -285,6 +293,11 @@ function lookupBarcode(code) {
     return null;
   }
   return hit;
+}
+
+function lookupPartById(partId) {
+  ensureCatalogMaps();
+  return partByIdMap.get(partId) || null;
 }
 
 export function handleBarcodeScan(scannedCode) {
@@ -422,9 +435,16 @@ export function onPartSearchKeydown(e) {
     // A scanner burst in this box is a code, never a fuzzy search: left to the
     // typed path, digits that match nothing would add whatever they grazed.
     const burst = S.scanBuffer.trim();
-    if (burst.toLowerCase() === query && burst.length >= SCAN_FIELD_MIN &&
-        Date.now() - S.lastScanKeyTime <= SCAN_BURST_MS) {
+    const burstLower = burst.toLowerCase();
+    if (burst.length >= SCAN_FIELD_MIN &&
+        Date.now() - S.lastScanKeyTime <= SCAN_BURST_MS &&
+        (burstLower === query || query.endsWith(burstLower))) {
       highlightedPartIndex = -1;
+      if (burstLower !== query) {
+        const raw = e.target.value || '';
+        const idx = raw.toLowerCase().lastIndexOf(burstLower);
+        if (idx >= 0) e.target.value = raw.slice(0, idx).trimEnd();
+      }
       // Same settle rule as the window handler: a CR mid-payload must not fire
       // on the partial code.
       scheduleScan(burst, null);
@@ -572,15 +592,30 @@ export async function loadPosCatalog() {
   renderScanRefusalChip();
   let res = null;
   try {
-    res = await fetch('/api/inventory');
-    if (!res.ok) throw new Error('Inventory unavailable');
-    S.inventoryItems = await res.json();
+    let fetchPromise = S._invPendingFetch;
+    if (!fetchPromise) {
+      fetchPromise = fetch('/api/inventory').then(async r => {
+        if (!r.ok) {
+          const err = new Error('Inventory unavailable');
+          err._res = r;
+          throw err;
+        }
+        return r.json();
+      });
+      S._invPendingFetch = fetchPromise;
+    }
+    try {
+      S.inventoryItems = await fetchPromise;
+    } finally {
+      if (S._invPendingFetch === fetchPromise) S._invPendingFetch = null;
+    }
     S.posCatalog = S.inventoryItems;
     if (typeof refreshInventoryBadge === 'function') refreshInventoryBadge(S.inventoryItems);
     barcodeMapSource = null;
     S.catalogLoadFailed = false;
     S.catalogLoadError = '';
   } catch (err) {
+    res = res || err?._res || null;
     console.error('Failed to load inventory for the repair counter:', err);
     // Keep any last-good catalog on screen: an empty shelf reads as "no parts
     // exist", which is a lie when the server is merely unreachable.
@@ -609,10 +644,10 @@ export function renderRepairRef() {
 }
 
 export async function copyRepairRef() {
-  try {
-    await navigator.clipboard.writeText(S.repairRefCode);
+  const ok = await copyTextSafe(S.repairRefCode);
+  if (ok) {
     showToast(t('pos.ref_copied', 'Copied {ref}').replace('{ref}', S.repairRefCode), 'success');
-  } catch (err) {
+  } else {
     showToast(t('pos.ref_label', 'Job reference: {ref}').replace('{ref}', S.repairRefCode), 'info');
   }
 }
@@ -968,8 +1003,7 @@ export function renderPartsTable() {
 
 export function quickAddPart(partId) {
   if (S.saleInFlight) return; // sale in flight: the job on screen is the request payload
-  const catalog = S.posCatalog || S.inventoryItems;
-  const part = catalog.find(p => p.id === partId);
+  const part = lookupPartById(partId);
   if (!part) return;
   if (part.stock_quantity <= 0) {
     showToast(t('pos.out_of_stock', '{name} is out of stock').replace('{name}', `${part.item_name || [part.brand, part.model_name, part.part_type].filter(Boolean).join(' ')}`), 'warning');
@@ -1265,8 +1299,9 @@ export function updateCartQty(index, delta) {
     item.qty += delta;
     if (item.qty <= 0) S.cart.splice(index, 1);
   } else {
-    const catalog = S.posCatalog || S.inventoryItems;
-    const inv = catalog.find(i => i.id === item.id);
+    const inv = typeof lookupPartById === 'function'
+      ? lookupPartById(item.id)
+      : (S.posCatalog || S.inventoryItems).find(i => i.id === item.id);
     const maxStock = inv ? Number(inv.stock_quantity) : Number(item.stock);
     const allowFrac = Boolean(item.allow_fractional) || Boolean(inv?.allow_fractional);
     if (delta > 0 && Number.isFinite(maxStock)) {
@@ -1290,8 +1325,11 @@ export async function editCartQtyPrompt(index) {
   if (S.saleInFlight) return; // sale in flight: the job on screen is the request payload
   const item = S.cart[index];
   if (!item) return;
-  const catalog = S.posCatalog || S.inventoryItems;
-  const inv = !item.is_labor ? catalog.find(i => i.id === item.id) : null;
+  const inv = !item.is_labor
+    ? (typeof lookupPartById === 'function'
+        ? lookupPartById(item.id)
+        : (S.posCatalog || S.inventoryItems).find(i => i.id === item.id))
+    : null;
   const allowFrac = !item.is_labor && (Boolean(item.allow_fractional) || Boolean(inv?.allow_fractional));
   const label = item.is_labor ? item.name : (item.item_name || `${item.brand} ${item.model_name} ${item.part_type}`);
   const v = await inputModal(`Quantity for ${label}`, {

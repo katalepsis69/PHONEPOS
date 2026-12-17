@@ -129,7 +129,8 @@ test('updateReleaseNotesFile generates required sections and zero em dashes', ()
     assert.match(content, /# What is New in TechParts POS \(v2\.2\)/);
     assert.match(content, /Custom feature highlight for shop cashiers/);
     assert.match(content, /Spreadsheet Import/i);
-    assert.match(content, /Automatic Price Calculation/i);
+    assert.match(content, /Flexible Price & Column Mapping/i);
+    assert.doesNotMatch(content, /Automatic Price Calculation|recalculate prices from cost|default markup percentages/i);
     assert.match(content, /Helpful Tips/i);
     assert.match(content, /Thermal Receipt Printing/i);
     assert.match(content, /Offline/i);

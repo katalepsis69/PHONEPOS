@@ -87,6 +87,9 @@ function unwrapLayers(css) {
 function compatTransform(css) {
   let out = unwrapLayers(css);
   out = out.replace(/oklch\(([^()]+)\)/gi, (full, inner) => oklchToCss(inner) || full);
+  // Edge < 111 drops gradient syntax carrying `--tw-gradient-position: ... in oklab`.
+  // Leave `color-mix(in oklab, ...)` intact inside `@supports`.
+  out = out.replace(/(--tw-gradient-position:[^;}]*?)\s+in\s+oklab\b/gi, '$1');
   // Individual `rotate` property landed in Edge 104; pair with `transform:rotate(...)`.
   out = out.replace(/(^|[;{])rotate:(\d+(?:\.\d+)?deg)/g, '$1transform:rotate($2);rotate:$2');
   return out;

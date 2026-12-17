@@ -1269,3 +1269,45 @@ test('deploy-cloud reads the owner PIN from stdin when no argument is given', as
     try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch (_) {}
   }
 });
+
+test('cloud handles malformed % cookies, zeros prices on import update, and guards refresh races', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pos-cloud-hard-'));
+  fs.writeFileSync(path.join(dataDir, 'manager-pin.txt'), '2468\n');
+  let child;
+  try {
+    const running = await startCloud(dataDir);
+    child = running.child;
+    const { base } = running;
+    await sync(base, TOKEN_A, 'north', [
+      event(1, 'inventory', 1, { id: 1, brand: 'Apple', model_name: 'iPhone 13', part_type: 'LCD', cost_price: 900, price_retail: 1800, price_technician: 1400, stock_quantity: 5, archived: 0 })
+    ]);
+    const { cookie } = await login(base);
+
+    // Unescaped '%' in an unrelated cookie must not cause URIError 400.
+    const ovRes = await fetch(`${base}/api/overview`, { headers: { Cookie: `utm=50%off; ${cookie}` } });
+    assert.strictEqual(ovRes.status, 200);
+
+    // Explicit 0 prices on an existing item must zero the mirror instead of leaving stale prices.
+    const impRes = await fetch(`${base}/api/inventory/import`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shop_id: 'north',
+        rows: [{ brand: 'Apple', model_name: 'iPhone 13', part_type: 'LCD', cost_price: 0, price_retail: 0, price_technician: 0, stock_quantity: 1 }]
+      })
+    });
+    assert.strictEqual(impRes.status, 200);
+    const rows = await (await fetch(`${base}/api/rows?table=inventory&shop=north`, { headers: { Cookie: cookie } })).json();
+    const updated = rows.find(r => r.id === 1);
+    assert.strictEqual(updated.cost_price, 0);
+    assert.strictEqual(updated.price_retail, 0);
+    assert.strictEqual(updated.price_technician, 0);
+
+    const appSrc = fs.readFileSync(path.join(ROOT, 'cloud', 'public', 'app.js'), 'utf8');
+    assert.match(appSrc, /const gen = \+\+refreshGen;[\s\S]*if \(gen !== refreshGen\) return;/, 'cloud refresh guards out-of-order completions');
+    assert.match(appSrc, /lastOkRefreshAt \|\| \(Date\.now\(\) - lastOkRefreshAt\) >= 5000/, 'SSE open throttles duplicate boot refresh');
+  } finally {
+    if (child) await stopCloud(child);
+    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});

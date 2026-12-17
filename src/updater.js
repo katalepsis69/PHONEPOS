@@ -8,7 +8,7 @@ const { spawn } = require('node:child_process');
 const { getBaseDir } = require('./db');
 
 const REPO = 'katalepsis69/PHONEPOS';
-const CURRENT_VERSION = '1.6';
+const CURRENT_VERSION = '1.7';
 
 /**
  * Parses a version string into an array of integers.
@@ -584,7 +584,7 @@ async function applyUpdateInner({ downloadUrl, expectedBytes = 0, currentVer = C
   const currentExe = process.execPath;
   const isPackaged = testHooks && testHooks.allowUnpackaged
     ? true
-    : !path.basename(currentExe).toLowerCase().endsWith('node.exe');
+    : !/^node(?:\.exe)?$/i.test(path.basename(currentExe));
 
   if (!isPackaged) {
     updateLog('apply refused: running in development mode (node.exe)');

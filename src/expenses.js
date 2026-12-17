@@ -50,17 +50,25 @@ function listExpenses(db, opts = {}) {
   const today = db.prepare("SELECT date('now','localtime') AS d").get().d;
   const from = /^\d{4}-\d{2}-\d{2}$/.test(String(opts.from || '')) ? String(opts.from) : today;
   const to = /^\d{4}-\d{2}-\d{2}$/.test(String(opts.to || '')) ? String(opts.to) : from;
-  const agg = db.prepare(
-    "SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0.0) AS total FROM expenses WHERE date(created_at, 'localtime') BETWEEN ? AND ?"
-  ).get(from, to);
-  const byCategory = db.prepare(
-    "SELECT category, COALESCE(SUM(amount), 0.0) AS total FROM expenses WHERE date(created_at, 'localtime') BETWEEN ? AND ? GROUP BY category ORDER BY total DESC"
-  ).all(from, to).map(r => ({ category: r.category, total: money(r.total) }));
+  // Sargable UTC superset lets SQLite seek idx_expenses_created_at instead of
+  // scanning every historical row on date(created_at, 'localtime').
+  const whereSql = "date(created_at, 'localtime') BETWEEN ? AND ? AND created_at >= datetime(?, '-1 day') AND created_at < datetime(?, '+2 days')";
+  const whereParams = [from, to, from, to];
+  const byCategoryRows = db.prepare(
+    `SELECT category, COUNT(*) AS cnt, COALESCE(SUM(amount), 0.0) AS total FROM expenses WHERE ${whereSql} GROUP BY category ORDER BY total DESC`
+  ).all(...whereParams);
+  let count = 0;
+  let totalRaw = 0;
+  const byCategory = byCategoryRows.map(r => {
+    count += r.cnt;
+    totalRaw += Number(r.total || 0);
+    return { category: r.category, total: money(r.total) };
+  });
   // Display list is capped; the totals above cover the whole window.
   const expenses = db.prepare(
-    "SELECT id, category, description, amount, actor_name, created_at, date(created_at, 'localtime') AS expense_date FROM expenses WHERE date(created_at, 'localtime') BETWEEN ? AND ? ORDER BY id DESC LIMIT 200"
-  ).all(from, to);
-  return { from, to, count: agg.count, total: money(agg.total), by_category: byCategory, expenses };
+    `SELECT id, category, description, amount, actor_name, created_at, date(created_at, 'localtime') AS expense_date FROM expenses WHERE ${whereSql} ORDER BY id DESC LIMIT 200`
+  ).all(...whereParams);
+  return { from, to, count, total: money(totalRaw), by_category: byCategory, expenses };
 }
 
 function deleteExpense(db, id, actor, ctx = {}) {

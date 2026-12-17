@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { DatabaseSync } = require('node:sqlite');
 const { initDb, DEFAULT_DB_PATH, getBaseDir, isProgramFilesPath } = require('./db');
 const {
@@ -88,7 +89,7 @@ function samplePreviewSale() {
     returns: [],
   };
 }
-const { listPrinters, defaultPrinter, encode, renderTestSlip, renderSaleSlip, renderSettlementSlip, renderClaimStubSlip, renderPickupReadySlip, renderZReadSlip, DEVICE_LINE_PREFIX } = printer;
+const { listPrinters, defaultPrinter, classifyPrinter, resolvePaperWidth, resolvePrintMode, PAPER_WIDTH_SETTINGS, isPaperSheet, encode, renderTestSlip, renderSaleSlip, renderSettlementSlip, renderClaimStubSlip, renderPickupReadySlip, renderZReadSlip, DEVICE_LINE_PREFIX } = printer;
 
 function buildReconcileSummary(db, day) {
   const dayShifts = db.prepare(`
@@ -101,7 +102,9 @@ function buildReconcileSummary(db, day) {
   const closedDayShifts = dayShifts.filter(s => s.status === 'closed');
   const totalShiftVariance = money(closedDayShifts.reduce((acc, s) => acc + (s.variance || 0), 0));
   const totalShiftCounted = money(closedDayShifts.reduce((acc, s) => acc + (s.counted_cash - (s.opening_float || 0)), 0));
-  const expensesRow = db.prepare("SELECT COALESCE(SUM(amount), 0.0) AS s FROM expenses WHERE date(created_at, 'localtime') = ?").get(day);
+  const expensesRow = db.prepare(
+    "SELECT COALESCE(SUM(amount), 0.0) AS s FROM expenses WHERE date(created_at, 'localtime') = ? AND created_at >= datetime(?, '-1 day') AND created_at < datetime(?, '+2 days')"
+  ).get(day, day, day);
   return {
     ...getDayBuckets(db, day),
     stored: getDayReconciliation(db, day),
@@ -130,6 +133,16 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.woff2': 'font/woff2'
 };
+
+const embeddedStaticCache = new Map();
+
+function matchesIfNoneMatch(req, etag) {
+  const header = req.headers['if-none-match'];
+  if (!header || typeof header !== 'string') return false;
+  const trimmed = header.trim();
+  if (trimmed === '*') return true;
+  return trimmed.split(',').some(tag => tag.trim() === etag);
+}
 
 const { json } = require('node:stream/consumers');
 
@@ -366,7 +379,7 @@ function createServer(opts = {}) {
       if (r && r.synced) {
         // Hygiene: without this the outbox grows forever.
         try {
-          db.prepare("DELETE FROM sync_outbox WHERE synced_at IS NOT NULL AND synced_at < datetime('now', '-30 days')").run();
+          db.prepare("DELETE FROM sync_outbox WHERE synced_at IS NOT NULL AND datetime(synced_at) < datetime('now', '-30 days')").run();
         } catch (_) {}
       }
       if (r && (r.unreadable || r.quarantined)) {
@@ -402,6 +415,160 @@ function createServer(opts = {}) {
   const SLOW_API_MS = 100;
   let _lanIpCache = null;
   let _lanIpCachedAt = 0;
+  let bootLicenseDropInChecked = false;
+
+  async function verifySystemDangerPin(req, res, session, elevated, confirmMsg, failAction) {
+    if (!session || session.type === 'staff' || !elevated) {
+      sendJson(res, 403, { error: 'Manager authorization required', code: 'elevation_required' });
+      return false;
+    }
+    const body = await parseBody(req);
+    if (body?.confirm !== true) {
+      sendJson(res, 400, { error: confirmMsg });
+      return false;
+    }
+    const rawPin = typeof body?.pin === 'string'
+      ? body.pin
+      : (typeof body?.password === 'string' ? body.password : '');
+    if (!rawPin) {
+      sendJson(res, 400, { error: 'Manager password / PIN is required' });
+      return false;
+    }
+    let ok = false;
+    try {
+      ok = verifyManagerPin(db, rawPin, 'counter');
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message });
+      return false;
+    }
+    if (!ok) {
+      audit(db, session, elevated, 'security', failAction, { note: 'incorrect manager PIN' });
+      sendJson(res, 403, { error: 'Incorrect manager password / PIN.' });
+      return false;
+    }
+    return true;
+  }
+
+  async function handleSystemUninstall(req, res, session, elevated) {
+    if (!(await verifySystemDangerPin(req, res, session, elevated, 'Uninstall confirmation is required', 'uninstall_failed'))) {
+      return;
+    }
+    const isPackaged = options.allowUnpackagedUninstall === true
+      || !/^node(?:\.exe)?$/i.test(path.basename(process.execPath));
+    if (!isPackaged) {
+      return sendJson(res, 200, {
+        success: false,
+        runningInDev: true,
+        message: 'Running in development mode (node.exe). Only installed or packaged builds can uninstall TechParts POS.'
+      });
+    }
+    const preUninstallBackupDir = getPreUninstallBackupDir(options, dbPath);
+    let preUninstallBackupPath = null;
+    try {
+      preUninstallBackupPath = createDbBackup(db, dbPath, preUninstallBackupDir);
+    } catch (err) {
+      logLine(`[uninstall] pre-uninstall backup failed: ${err.message}`);
+      return sendJson(res, 500, { error: 'Pre-uninstall backup failed; uninstall aborted so no shop data was deleted.' });
+    }
+    audit(db, session, true, 'system', 'uninstall', { service_mode: isServiceMode, backup_path: preUninstallBackupPath });
+    const scriptText = buildUninstallScript({
+      pid: process.pid,
+      execPath: process.execPath,
+      baseDir: getBaseDir(),
+      dbDir: path.dirname(dbPath),
+      backupDir,
+      logFile: logFilePath(),
+      crashFile: crashFilePath(),
+      serviceMode: isServiceMode
+    });
+    if (typeof options.onUninstallTest === 'function') {
+      return sendJson(res, 200, {
+        success: true,
+        backup_path: preUninstallBackupPath,
+        script: scriptText,
+        ...options.onUninstallTest(scriptText, preUninstallBackupPath)
+      });
+    }
+    const scriptPath = path.join(os.tmpdir(), `techparts-uninstall-${process.pid}.cmd`);
+    fs.writeFileSync(scriptPath, scriptText, 'utf8');
+    sendJson(res, 200, {
+      success: true,
+      backup_path: preUninstallBackupPath,
+      message: 'Backup saved. Uninstalling TechParts POS and removing all data...'
+    });
+    if (autoExitWatchdog) clearInterval(autoExitWatchdog);
+    if (process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test') return;
+    setTimeout(() => {
+      try { db.close(); } catch (_) {}
+      releaseInstanceLock();
+      try {
+        const { spawn } = require('node:child_process');
+        spawn('cmd.exe', ['/d', '/c', scriptPath], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        }).unref();
+      } catch (_) {}
+      try { server.close(() => process.exit(0)); } catch (_) {}
+      setTimeout(() => process.exit(0), 400);
+    }, 150);
+  }
+
+  async function handleSystemReset(req, res, session, elevated) {
+    if (!(await verifySystemDangerPin(req, res, session, elevated, 'Reset confirmation is required', 'reset_everything_failed'))) {
+      return;
+    }
+    // Preserve license, trial clock, and machine binding state across a factory data reset.
+    const preservedKeys = [
+      'license_key',
+      'first_run_ts',
+      'last_seen_ts',
+      'trial_max_seen_ts',
+      'license_seen_ts',
+      'trial_compromised',
+      'trial_seal',
+      'trial_seal_secret',
+      'workstation_machine_id',
+      'workstation_machine_guid'
+    ];
+    const preserved = [];
+    for (const k of preservedKeys) {
+      const row = db.prepare('SELECT value FROM shop_settings WHERE key = ?').get(k);
+      if (row && row.value != null && row.value !== '') preserved.push([k, row.value]);
+    }
+
+    db.close();
+    try {
+      for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        fs.rmSync(target, { force: true });
+      }
+    } catch (err) {
+      db = initDb(dbPath);
+      logLine(`[reset-everything] could not remove database file: ${err.message}`);
+      return sendJson(res, 409, { error: 'Database file is in use and could not be reset. Close any other open tools and try again.' });
+    }
+    if (fs.existsSync(dbPath)) {
+      db = initDb(dbPath);
+      return sendJson(res, 409, { error: 'Database file could not be removed. Close any other open tools and try again.' });
+    }
+    let clearedBackups = 0;
+    if (fs.existsSync(backupDir)) {
+      for (const f of fs.readdirSync(backupDir)) {
+        if (/^(shop-|shop_backup_)[A-Za-z0-9._-]*\.db/.test(f)) {
+          try { fs.rmSync(path.join(backupDir, f), { force: true }); clearedBackups++; } catch (_) {}
+        }
+      }
+    }
+    db = initDb(dbPath);
+    const putSetting = db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)');
+    for (const [k, v] of preserved) putSetting.run(k, v);
+    audit(db, session, true, 'system', 'reset_everything', { backups_cleared: clearedBackups });
+    return sendJson(res, 200, {
+      success: true,
+      backups_cleared: clearedBackups,
+      message: 'All shop data, settings, staff, and backups have been reset.'
+    });
+  }
 
   const server = http.createServer(async (req, res) => {
     // The cloud mirror's header wall, mirrored from cloud/server.js minus HSTS
@@ -514,7 +681,10 @@ function createServer(opts = {}) {
         // Status + activate stay open so the lock screen can render and unlock.
         // System shutdown + heartbeat stay open so the app can always be cleanly exited.
         // Login stays open: a locked workstation still needs the staff picker rendered.
-        const license = getLicenseStatus(db);
+        const license = getLicenseStatus(db, null, {
+          checkDropIn: pathname === '/api/license/status' || !bootLicenseDropInChecked
+        });
+        bootLicenseDropInChecked = true;
         // Only what the lock screen and a clean exit need stays reachable once
         // the trial ends; staff management and the rest of /api/auth/* lock
         // with everything else (each still authenticates internally).
@@ -638,12 +808,14 @@ function createServer(opts = {}) {
           if (!elevated) return elevationDenied();
           if (isDefaultPin(db)) return factoryPinDenied();
           const body = await parseBody(req);
-          return sendJson(res, 200, importInventory(db, body.rows, ctx, {
-            op_id: body.op_id,
-            auto_price: body.auto_price,
-            retail_markup: body.retail_markup,
-            wholesale_markup: body.wholesale_markup
-          }));
+          try {
+            return sendJson(res, 200, importInventory(db, body.rows, ctx, {
+              op_id: body.op_id
+            }));
+          } catch (err) {
+            if (isSkuDupError(err)) return sendJson(res, 409, { error: 'Duplicate SKU barcode in import' });
+            throw err;
+          }
         }
 
         if (pathname === '/api/inventory/bulk-edit' && method === 'POST') {
@@ -926,10 +1098,8 @@ function createServer(opts = {}) {
           const body = await parseBody(req);
           // The read sides fall back silently on junk (warrantyDays() reads 7,
           // colsFor() reads 48 columns), so a typed value must be checked here,
-          // while the manager still knows they typed it. The two markup keys
-          // joined the loop after a saved junk value was silently ignored by
-          // CSV auto-price and bulk recalculate.
-          for (const key of ['warranty_days', 'settle_elevation_threshold', 'default_retail_markup_pct', 'default_wholesale_markup_pct', 'shift_variance_threshold']) {
+          // while the manager still knows they typed it.
+          for (const key of ['warranty_days', 'settle_elevation_threshold', 'shift_variance_threshold']) {
             if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
             const raw = String(body[key] ?? '').trim();
             if (!raw) continue; // cleared field: the read side keeps its default
@@ -949,22 +1119,36 @@ function createServer(opts = {}) {
             body.business_type = mode || 'hybrid';
           }
           if (Object.prototype.hasOwnProperty.call(body, 'receipt_paper_width')) {
-            const w = String(body.receipt_paper_width ?? '').trim();
-            if (w && w !== '58mm' && w !== '80mm') {
-              return sendJson(res, 400, { error: 'receipt_paper_width must be 58mm or 80mm' });
+            const raw = body.receipt_paper_width;
+            const w = raw === null || raw === undefined ? '' : String(raw).trim().toLowerCase();
+            if (w && !PAPER_WIDTH_SETTINGS.includes(w)) {
+              return sendJson(res, 400, { error: 'receipt_paper_width must be auto, 58mm, 76mm, 80mm, a5 or a4' });
             }
+            body.receipt_paper_width = w || '80mm';
+          }
+          if (Object.prototype.hasOwnProperty.call(body, 'print_mode')) {
+            const raw = body.print_mode;
+            const pm = raw === null || raw === undefined ? '' : String(raw).trim().toLowerCase();
+            if (pm && !['auto', 'escpos', 'browser'].includes(pm)) {
+              return sendJson(res, 400, { error: 'print_mode must be auto, escpos or browser' });
+            }
+            body.print_mode = pm || 'auto';
           }
           if (Object.prototype.hasOwnProperty.call(body, 'receipt_template')) {
-            const t = String(body.receipt_template ?? '').trim();
+            const raw = body.receipt_template;
+            const t = raw === null || raw === undefined ? '' : String(raw).trim();
             if (t && !['standard', 'compact', 'boxed', 'airy', 'grid'].includes(t)) {
               return sendJson(res, 400, { error: 'receipt_template must be standard, compact, boxed, airy or grid' });
             }
+            body.receipt_template = t || 'standard';
           }
           if (Object.prototype.hasOwnProperty.call(body, 'receipt_item_rows')) {
-            const m = String(body.receipt_item_rows ?? '').trim();
+            const raw = body.receipt_item_rows;
+            const m = raw === null || raw === undefined ? '' : String(raw).trim();
             if (m && !['auto', 'two_line', 'one_line'].includes(m)) {
               return sendJson(res, 400, { error: 'receipt_item_rows must be auto, two_line or one_line' });
             }
+            body.receipt_item_rows = m || 'auto';
           }
           // DNS resolution at save time only (drain must not gain a failure
           // mode). A public hostname pointing at a private IP is rejected
@@ -1035,13 +1219,26 @@ function createServer(opts = {}) {
         if (pathname === '/api/receipt/preview' && method === 'POST') {
           if (!elevated) return elevationDenied();
           const overrides = await parseBody(req);
+          const ov = overrides && typeof overrides === 'object' ? overrides : {};
+          const storeOverrides = {};
+          for (const k of ['gcash_name', 'shop_address', 'gcash_number', 'warranty_days', 'warranty_policy_text', 'shop_footer_note', 'business_type']) {
+            if (typeof ov[k] === 'string') storeOverrides[k] = ov[k];
+          }
+          const rawWidth = String(ov.paper_width || '').trim().toLowerCase();
+          const printerHint = ov.printer_name
+            ? { name: String(ov.printer_name), driver: String(ov.printer_driver || ''), port: String(ov.printer_port || '') }
+            : (getShopSettings(db).printer_name || null);
+          const effectiveWidth = rawWidth === 'auto'
+            ? resolvePaperWidth('auto', printerHint)
+            : (PAPER_WIDTH_SETTINGS.includes(rawWidth) ? rawWidth : '80mm');
           const settings = {
             ...getShopSettings(db),
-            receipt_paper_width: overrides.paper_width === '58mm' ? '58mm' : '80mm',
-            receipt_template: ['standard', 'compact', 'boxed', 'airy', 'grid'].includes(overrides.template) ? overrides.template : 'standard',
-            receipt_item_rows: ['auto', 'two_line', 'one_line'].includes(overrides.item_rows) ? overrides.item_rows : 'auto',
+            ...storeOverrides,
+            receipt_paper_width: effectiveWidth,
+            receipt_template: ['standard', 'compact', 'boxed', 'airy', 'grid'].includes(ov.template) ? ov.template : 'standard',
+            receipt_item_rows: ['auto', 'two_line', 'one_line'].includes(ov.item_rows) ? ov.item_rows : 'auto',
           };
-          return sendJson(res, 200, { lines: renderSaleSlip(samplePreviewSale(), settings) });
+          return sendJson(res, 200, { resolved_width: effectiveWidth, lines: renderSaleSlip(samplePreviewSale(), settings) });
         }
 
         if (pathname === '/api/settings/pair-cloud' && method === 'POST') {
@@ -1146,10 +1343,18 @@ function createServer(opts = {}) {
         // an engine fault answers the outer catch's generic 500, never the
         // engine's text.
         if (pathname === '/api/printers' && method === 'GET') {
-          const { printers, error } = await listPrinters();
+          const { printers, error, spoolerRunning, metaByName } = await listPrinters();
           // The lookup's error is the same helper stderr the send path gets, so
           // it is clipped by the same rule before any picker shows it.
-          return sendJson(res, error ? 502 : 200, error ? { error: clipPrintError(error) } : { printers });
+          return sendJson(res, error ? 502 : 200, error
+            ? { error: clipPrintError(error) }
+            : {
+                spoolerRunning: spoolerRunning !== false,
+                printers: printers.map((p) => ({
+                  ...p,
+                  ...classifyPrinter({ ...p, ...(metaByName?.[p.name] || {}), spoolerRunning }),
+                })),
+              });
         }
 
         if (pathname === '/api/print' && method === 'POST') {
@@ -1185,13 +1390,25 @@ function createServer(opts = {}) {
           // are in the queue and paper is already out, whatever happens next.
           let delivered = null;
           try {
-            let slip;
+            let buildSlip;
             if (kind === 'test') {
-              slip = renderTestSlip(settings);
+              const reqWidth = String(body.paper_width || '').trim().toLowerCase();
+              if (PAPER_WIDTH_SETTINGS.includes(reqWidth)) {
+                settings.receipt_paper_width = reqWidth;
+              }
+              const reqMode = String(body.print_mode || '').trim().toLowerCase();
+              if (['auto', 'escpos', 'browser'].includes(reqMode)) {
+                settings.print_mode = reqMode;
+              }
+              if (typeof body.printer_name === 'string' && !/[\r\n\0]/.test(body.printer_name)) {
+                const p = body.printer_name.trim();
+                settings.printer_name = p === '__auto__' ? '' : p;
+              }
+              buildSlip = (s) => renderTestSlip(s);
             } else if (kind === 'sale') {
               const sale = getSaleDetails(db, Number(body.sale_id));
               if (!sale) throw new Error('Sale not found');
-              slip = renderSaleSlip(sale, settings);
+              buildSlip = (s) => renderSaleSlip(sale, s);
             } else if (kind === 'settlement') {
               // The payment id alone cannot render this slip: what the customer
               // still owes is a live figure on the customer record, not a column
@@ -1202,28 +1419,35 @@ function createServer(opts = {}) {
               const customer = getCustomerDetails(db, String(body.customer_name || ''));
               const payment = (customer?.payments || []).find((p) => p.id === Number(body.payment_id));
               if (!payment) throw new Error('Settlement payment not found');
-              slip = renderSettlementSlip(payment, customer, settings);
+              buildSlip = (s) => renderSettlementSlip(payment, customer, s);
             } else if (kind === 'pickup_ready') {
               // The slip states the queue's truth, so the ticket row is read
               // from the database, not from the tab's payload. Notice paper,
               // not money paper: the same no-dedup rule as the claim stub.
               const ticket = db.prepare('SELECT * FROM repairs WHERE id = ?').get(Number(body.repair_id));
               if (!ticket) throw new Error('Repair ticket not found');
-              slip = renderPickupReadySlip(ticket, settings);
+              buildSlip = (s) => renderPickupReadySlip(ticket, s);
             } else if (kind === 'claim_stub') {
               // Estimate paper from the POS tab's cart: the tab renders the
               // same fields on the browser path, so the payload rides the body.
               // No dedup window: a claim stub is not money paper and a manager
               // may legitimately print it twice.
-              slip = renderClaimStubSlip(body, settings);
+              buildSlip = (s) => renderClaimStubSlip(body, s);
             } else if (kind === 'z_read') {
               if (!elevated) return elevationDenied();
               const day = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date || ''))
                 ? String(body.date)
                 : db.prepare("SELECT date('now','localtime') AS d").get().d;
-              slip = renderZReadSlip(buildReconcileSummary(db, day), settings);
+              const summary = buildReconcileSummary(db, day);
+              buildSlip = (s) => renderZReadSlip(summary, s);
             } else {
               throw new Error(`Unknown print job '${kind}'`);
+            }
+            const preliminaryWidth = resolvePaperWidth(settings.receipt_paper_width, settings.printer_name || null);
+            let slip = buildSlip({ ...settings, receipt_paper_width: preliminaryWidth });
+            const effectiveMode = ['auto', 'escpos', 'browser'].includes(settings.print_mode) ? settings.print_mode : 'auto';
+            if (effectiveMode === 'browser' || (effectiveMode === 'auto' && isPaperSheet(settings.receipt_paper_width))) {
+              return sendJson(res, 200, { ok: false, fallback: true, driver_mode: true });
             }
             // The configured queue is the answer, so || short-circuits and the
             // enumeration never runs: listPrinters() costs ~1.4 s of PowerShell
@@ -1231,9 +1455,19 @@ function createServer(opts = {}) {
             // Settings names a queue. An unconfigured shop still pays it and
             // still falls through to defaultPrinter, and an enumeration that
             // yields nothing usable still lands on the error below.
+            let enumeratedPrinters = null;
             const target = settings.printer_name
-              || defaultPrinter((await listPrinters()).printers);
+              || defaultPrinter((enumeratedPrinters = (await listPrinters()).printers));
             if (!target) throw new Error('No printer found. Check the cable, then Refresh in Settings.');
+            const targetRow = (enumeratedPrinters || []).find((p) => p.name === target) || { name: target };
+            const resolvedWidth = resolvePaperWidth(settings.receipt_paper_width, targetRow);
+            const resolvedMode = resolvePrintMode(effectiveMode, resolvedWidth, targetRow);
+            if (resolvedMode === 'browser') {
+              return sendJson(res, 200, { ok: false, fallback: true, driver_mode: true });
+            }
+            if (resolvedWidth !== preliminaryWidth) {
+              slip = buildSlip({ ...settings, receipt_paper_width: resolvedWidth });
+            }
             // Read off the namespace, never a binding captured at require time:
             // tests/helper.js replaces printer.sendRaw so no test can ever put
             // bytes in a live queue, and a destructured copy of the original can
@@ -1805,124 +2039,11 @@ function createServer(opts = {}) {
         }
 
         if (pathname === '/api/system/uninstall' && method === 'POST') {
-          if (!session || session.type === 'staff' || !elevated) return elevationDenied();
-          const body = await parseBody(req);
-          if (body?.confirm !== true) {
-            return sendJson(res, 400, { error: 'Uninstall confirmation is required' });
-          }
-          const rawPin = typeof body?.pin === 'string'
-            ? body.pin
-            : (typeof body?.password === 'string' ? body.password : '');
-          if (!rawPin) {
-            return sendJson(res, 400, { error: 'Manager password / PIN is required' });
-          }
-          let ok = false;
-          try {
-            ok = verifyManagerPin(db, rawPin, 'counter');
-          } catch (err) {
-            return sendJson(res, err.statusCode || 400, { error: err.message });
-          }
-          if (!ok) {
-            audit(db, session, elevated, 'security', 'uninstall_failed', { note: 'incorrect manager PIN' });
-            return sendJson(res, 403, { error: 'Incorrect manager password / PIN.' });
-          }
-          const isPackaged = options.allowUnpackagedUninstall === true
-            || !path.basename(process.execPath).toLowerCase().endsWith('node.exe');
-          if (!isPackaged) {
-            return sendJson(res, 200, {
-              success: false,
-              runningInDev: true,
-              message: 'Running in development mode (node.exe). Only installed or packaged builds can uninstall TechParts POS.'
-            });
-          }
-          audit(db, session, true, 'system', 'uninstall', { service_mode: isServiceMode });
-          const scriptText = buildUninstallScript({
-            pid: process.pid,
-            execPath: process.execPath,
-            baseDir: getBaseDir(),
-            dbDir: path.dirname(dbPath),
-            backupDir,
-            logFile: logFilePath(),
-            crashFile: crashFilePath(),
-            serviceMode: isServiceMode
-          });
-          if (typeof options.onUninstallTest === 'function') {
-            return sendJson(res, 200, { success: true, script: scriptText, ...options.onUninstallTest(scriptText) });
-          }
-          const scriptPath = path.join(os.tmpdir(), `techparts-uninstall-${process.pid}.cmd`);
-          fs.writeFileSync(scriptPath, scriptText, 'utf8');
-          sendJson(res, 200, { success: true, message: 'Uninstalling TechParts POS and removing all data...' });
-          if (autoExitWatchdog) clearInterval(autoExitWatchdog);
-          if (process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test') return;
-          setTimeout(() => {
-            try { db.close(); } catch (_) {}
-            releaseInstanceLock();
-            try {
-              const { spawn } = require('node:child_process');
-              spawn('cmd.exe', ['/d', '/c', scriptPath], {
-                detached: true,
-                stdio: 'ignore',
-                windowsHide: true
-              }).unref();
-            } catch (_) {}
-            try { server.close(() => process.exit(0)); } catch (_) {}
-            setTimeout(() => process.exit(0), 400);
-          }, 150);
-          return;
+          return await handleSystemUninstall(req, res, session, elevated);
         }
 
         if (pathname === '/api/system/reset-everything' && method === 'POST') {
-          if (!session || session.type === 'staff' || !elevated) return elevationDenied();
-          const body = await parseBody(req);
-          if (body?.confirm !== true) {
-            return sendJson(res, 400, { error: 'Reset confirmation is required' });
-          }
-          const rawPin = typeof body?.pin === 'string'
-            ? body.pin
-            : (typeof body?.password === 'string' ? body.password : '');
-          if (!rawPin) {
-            return sendJson(res, 400, { error: 'Manager password / PIN is required' });
-          }
-          let ok = false;
-          try {
-            ok = verifyManagerPin(db, rawPin, 'counter');
-          } catch (err) {
-            return sendJson(res, err.statusCode || 400, { error: err.message });
-          }
-          if (!ok) {
-            audit(db, session, elevated, 'security', 'reset_everything_failed', { note: 'incorrect manager PIN' });
-            return sendJson(res, 403, { error: 'Incorrect manager password / PIN.' });
-          }
-
-          // Preserve license and trial clock state across a factory data reset.
-          const preservedKeys = ['license_key', 'first_run_ts', 'last_seen_ts', 'trial_compromised', 'trial_seal', 'trial_seal_secret'];
-          const preserved = [];
-          for (const k of preservedKeys) {
-            const row = db.prepare('SELECT value FROM shop_settings WHERE key = ?').get(k);
-            if (row && row.value != null && row.value !== '') preserved.push([k, row.value]);
-          }
-
-          db.close();
-          for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-            try { fs.rmSync(target, { force: true }); } catch (_) {}
-          }
-          let clearedBackups = 0;
-          if (fs.existsSync(backupDir)) {
-            for (const f of fs.readdirSync(backupDir)) {
-              if (/^(shop-|shop_backup_)[A-Za-z0-9._-]*\.db/.test(f)) {
-                try { fs.rmSync(path.join(backupDir, f), { force: true }); clearedBackups++; } catch (_) {}
-              }
-            }
-          }
-          db = initDb(dbPath);
-          const putSetting = db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)');
-          for (const [k, v] of preserved) putSetting.run(k, v);
-          audit(db, session, true, 'system', 'reset_everything', { backups_cleared: clearedBackups });
-          return sendJson(res, 200, {
-            success: true,
-            backups_cleared: clearedBackups,
-            message: 'All shop data, settings, staff, and backups have been reset.'
-          });
+          return await handleSystemReset(req, res, session, elevated);
         }
 
         // GITHUB RELEASES UPDATER
@@ -2005,29 +2126,66 @@ function createServer(opts = {}) {
         return;
       }
 
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      let st = null;
+      try { st = fs.statSync(filePath); } catch (_) { st = null; }
+      const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+      const isCompressibleExt = (ext) => ext === '.html' || ext === '.css' || ext === '.js' || ext === '.json' || ext === '.svg';
+      if (st && st.isFile()) {
         const ext = path.extname(filePath);
-        // no-cache on disk-served files too: without it the browser applies
-        // heuristic freshness and keeps serving a stale UI after a rebuild.
-        // (Applies to the dev/`start.bat` path; the embedded branch has its own.)
-        res.writeHead(200, {
+        const etag = `W/"${st.size}-${Math.trunc(st.mtimeMs)}"`;
+        if (matchesIfNoneMatch(req, etag)) {
+          res.writeHead(304, { 'Cache-Control': 'no-cache', ETag: etag });
+          res.end();
+          return;
+        }
+        const useGzip = acceptsGzip && st.size >= 1024 && isCompressibleExt(ext);
+        const headers = {
           'Content-Type': MIME_TYPES[ext] || 'text/plain',
-          'Cache-Control': 'no-cache'
-        });
+          'Cache-Control': 'no-cache',
+          ETag: etag
+        };
+        if (useGzip) {
+          headers['Content-Encoding'] = 'gzip';
+          headers['Vary'] = 'Accept-Encoding';
+        }
+        res.writeHead(200, headers);
         // A mid-read failure with no 'error' listener raises uncaught: the
         // response hangs and the crash handler fires. Headers are already out,
         // so there is nothing to send but a teardown.
-        fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+        const stream = fs.createReadStream(filePath).on('error', () => res.destroy());
+        if (useGzip) stream.pipe(zlib.createGzip().on('error', () => res.destroy())).pipe(res);
+        else stream.pipe(res);
       } else if (global.__EMBEDDED_STATIC__ && global.__EMBEDDED_STATIC__[reqPath]) {
         const file = global.__EMBEDDED_STATIC__[reqPath];
         const ext = path.extname(reqPath);
-        // woff2 rides along as base64 (binary); everything else embedded as utf8.
-        const body = Buffer.isBuffer(file) ? file : Buffer.from(file, 'utf8');
-        res.writeHead(200, {
+        let cached = embeddedStaticCache.get(reqPath);
+        if (!cached || cached.raw !== file) {
+          // woff2 rides along as base64 (binary); everything else embedded as utf8.
+          const body = Buffer.isBuffer(file) ? file : Buffer.from(file, 'utf8');
+          const etag = `W/"${body.length}-${crypto.createHash('sha1').update(body).digest('hex').slice(0, 12)}"`;
+          cached = { raw: file, body, etag, gzipBody: null };
+          embeddedStaticCache.set(reqPath, cached);
+        }
+        if (matchesIfNoneMatch(req, cached.etag)) {
+          res.writeHead(304, { 'Cache-Control': 'no-cache', ETag: cached.etag });
+          res.end();
+          return;
+        }
+        const useGzip = acceptsGzip && cached.body.length >= 1024 && isCompressibleExt(ext);
+        const headers = {
           'Content-Type': MIME_TYPES[ext] || 'text/plain',
-          'Cache-Control': 'no-cache'
-        });
-        res.end(body);
+          'Cache-Control': 'no-cache',
+          ETag: cached.etag
+        };
+        let payload = cached.body;
+        if (useGzip) {
+          if (!cached.gzipBody) cached.gzipBody = zlib.gzipSync(cached.body);
+          payload = cached.gzipBody;
+          headers['Content-Encoding'] = 'gzip';
+          headers['Vary'] = 'Accept-Encoding';
+        }
+        res.writeHead(200, headers);
+        res.end(payload);
       } else {
         res.writeHead(404, { 'Content-Type': 'text/plain' });
         res.end('Not Found');
@@ -2053,6 +2211,10 @@ function createServer(opts = {}) {
   // a caller holds can be a closed handle while the live one is the replacement.
   // The test harness closes the live handle through this after a restore, or the
   // restored file stays locked on Windows and the temp database is never removed.
+  server.headersTimeout = 15000;
+  server.requestTimeout = 30000;
+  server.keepAliveTimeout = 60000;
+
   return { server, db, getDb: () => db };
 }
 
@@ -2589,6 +2751,24 @@ function startServer(preferredPort = process.env.PORT ? parseInt(process.env.POR
     process.exit(1); // lingering unlistening helps nobody; start.bat surfaces the code
   });
 
+  let shuttingDown = false;
+  function shutdownCleanly(code = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (autoExitWatchdog) { clearInterval(autoExitWatchdog); autoExitWatchdog = null; }
+    try {
+      const cur = getDb();
+      if (cur && cur.open !== false) {
+        cur.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        cur.close();
+      }
+    } catch (_) {}
+    releaseInstanceLock();
+    try { server.close(() => process.exit(code)); } catch (_) {}
+    const forceTimer = setTimeout(() => process.exit(code), 300);
+    if (forceTimer.unref) forceTimer.unref();
+  }
+
   server.listen(currentPort, host, () => {
     listenerUp = true;
     console.log(`\n======================================================`);
@@ -2637,8 +2817,7 @@ function startServer(preferredPort = process.env.PORT ? parseInt(process.env.POR
         const maxSilenceMs = hasReceivedInitialHeartbeat ? 120000 : 180000;
         if (Date.now() - lastClientHeartbeat > maxSilenceMs) {
           logLine('Auto-exit: no client activity detected — shutting down.');
-          releaseInstanceLock();
-          process.exit(0);
+          shutdownCleanly(0);
         }
       }, 5000);
       if (autoExitWatchdog.unref) autoExitWatchdog.unref();
@@ -2660,7 +2839,7 @@ function startServer(preferredPort = process.env.PORT ? parseInt(process.env.POR
   process.on('exit', releaseInstanceLock);
   for (const sig of ['SIGINT', 'SIGBREAK', 'SIGTERM']) {
     try {
-      process.on(sig, () => { releaseInstanceLock(); process.exit(0); });
+      process.on(sig, () => shutdownCleanly(0));
     } catch (_) {}
   }
 
@@ -2739,6 +2918,19 @@ if (require.main === module || (process.argv[1] && process.argv[1].endsWith('.ex
   }
 }
 
+function getPreUninstallBackupDir(options, dbPath, env = process.env) {
+  if (options?.uninstallBackupDir) return options.uninstallBackupDir;
+  if (!options?.ignoreTestEnv && isTestEnv()) return path.join(path.dirname(dbPath), 'uninstall-backup');
+  if (env.PUBLIC) return path.join(env.PUBLIC, 'Desktop', 'TechPartsPOS-Backup');
+  const publicDesktop = process.platform === 'win32'
+    ? path.join(env.SystemDrive || 'C:', 'Users', 'Public', 'Desktop')
+    : '';
+  const desktopRoot = (publicDesktop && fs.existsSync(publicDesktop))
+    ? publicDesktop
+    : path.join(os.homedir(), 'Desktop');
+  return path.join(desktopRoot, 'TechPartsPOS-Backup');
+}
+
 function buildUninstallScript({
   pid = process.pid,
   execPath = process.execPath,
@@ -2764,22 +2956,33 @@ function buildUninstallScript({
     'schtasks /Delete /TN "TechPartsPOS-Server" /F >nul 2>&1'
   ];
   if (runInno) {
-    lines.push(`"${win(uninsExe)}" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES`);
+    lines.push(
+      `"${win(uninsExe)}" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES`,
+      'ping 127.0.0.1 -n 3 >nul'
+    );
   }
   if (inProgramFiles) {
     lines.push(
-      `attrib -h -s "${win(baseDir)}" >nul 2>&1`,
-      `if exist "${win(baseDir)}" rmdir /s /q "${win(baseDir)}" >nul 2>&1`,
-      'for /d %%U in ("C:\\Users\\*") do if exist "%%U\\AppData\\Local\\TechPartsPOS" rmdir /s /q "%%U\\AppData\\Local\\TechPartsPOS" >nul 2>&1'
+      `if exist "${win(baseDir)}" (`,
+      `  takeown /F "${win(baseDir)}" /A /R /D Y >nul 2>&1`,
+      `  icacls "${win(baseDir)}" /grant "*S-1-5-32-544:(OI)(CI)F" /T /C >nul 2>&1`,
+      `  attrib -h -s -r "${win(baseDir)}" >nul 2>&1`,
+      `  attrib -h -s -r "${win(baseDir)}\\*" /S /D >nul 2>&1`,
+      `  rmdir /s /q "${win(baseDir)}" >nul 2>&1`,
+      ')',
+      'for /d %%U in ("%SystemDrive%\\Users\\*") do if exist "%%U\\AppData\\Local\\TechPartsPOS" rmdir /s /q "%%U\\AppData\\Local\\TechPartsPOS" >nul 2>&1'
     );
     if (path.basename(appDir).toLowerCase() === 'techpartspos') {
-      lines.push(`if exist "${win(appDir)}" rmdir /s /q "${win(appDir)}" >nul 2>&1`);
+      lines.push(
+        `if exist "${win(execPath)}.old" del /f /q "${win(execPath)}.old" >nul 2>&1`,
+        `if exist "${win(appDir)}" rmdir /s /q "${win(appDir)}" >nul 2>&1`
+      );
     }
   } else {
     for (const dir of new Set([dbDir, backupDir, path.join(baseDir, 'updates'), path.join(baseDir, 'runtime')])) {
       if (dir && dir !== appDir) lines.push(`if exist "${win(dir)}" rmdir /s /q "${win(dir)}" >nul 2>&1`);
     }
-    for (const file of new Set([logFile, crashFile, `${logFile}.1`, execPath])) {
+    for (const file of new Set([logFile, crashFile, `${logFile}.1`, execPath, `${execPath}.old`])) {
       if (file) lines.push(`if exist "${win(file)}" del /f /q "${win(file)}" >nul 2>&1`);
     }
   }
@@ -2807,5 +3010,6 @@ module.exports = {
   runtimeStatePath,
   runInstalledLauncher,
   isInstanceLockLive,
-  buildUninstallScript
+  buildUninstallScript,
+  getPreUninstallBackupDir
 };

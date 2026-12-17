@@ -1,6 +1,6 @@
 import { S } from './state.js';
-import { addTenderedAmount, applyThemeVisual, closeModal, closeTopModal, confirmModal, currentTopModalId, debounce, initConfirmModal, initInputModal, initLiveClock, openModal, searchCustomers, searchInventory, searchReturns, searchSales, showToast, toggleTheme } from './ui.js';
-import { applyRoleVisibility, checkLicenseStatus, clearQrImage, copyMachineId, disconnectCloud, dismissLicenseOverlay, doLogout, handleLicenseFileUpload, initLoginGateListeners, initSessionGate, loadAuditChain, loadAuditLog, loadPrinters, loadReceiptPreview, loadShopSettings, loginGateBack, openPinSetup, openSettingsModal, onSettingsQrPathInput, handleQrFileUpload, pairCloudWithCode, pasteLicenseKeyTo, probeServer, saveShopSettings, skipPinSetup, submitLicenseActivation, submitLoginPin, submitNewStaff, submitPinChange, submitPinSetup, submitPinVerification, submitSettingsLicenseActivation, closePinModal, renderStaffPanel, requireManagerPin, setElevation, deactivateStaffPrompt, resetStaffPinPrompt, switchSettingsTab, toggleCostPriceReveal, updateLicensePreview, applyBusinessPreset, switchActiveBusinessProfile, updateStoreMarkupPreview, syncCloudUi, openForgotPinPanel, closeForgotPinPanel, submitRecoveryPinReset, submitRecoveryPasswordChange } from './auth.js';
+import { addTenderedAmount, applyThemeVisual, closeModal, closeTopModal, confirmModal, copyTextSafe, currentTopModalId, debounce, hasBlockingGate, initConfirmModal, initInputModal, initLiveClock, openModal, searchCustomers, searchInventory, searchReturns, searchSales, showToast, toggleTheme } from './ui.js';
+import { applyRoleVisibility, checkLicenseStatus, clearQrImage, copyMachineId, disconnectCloud, dismissLicenseOverlay, doLogout, handleLicenseFileUpload, initLoginGateListeners, initSessionGate, isPrintingPaneVisible, loadAuditChain, loadAuditLog, loadPrinters, loadReceiptPreview, loadShopSettings, loginGateBack, openPinSetup, openSettingsModal, onSettingsQrPathInput, handleQrFileUpload, pairCloudWithCode, pasteLicenseKeyTo, probeServer, saveShopSettings, skipPinSetup, stopPrinterMonitor, submitLicenseActivation, submitLoginPin, submitNewStaff, submitPinChange, submitPinSetup, submitPinVerification, submitSettingsLicenseActivation, closePinModal, renderStaffPanel, requireManagerPin, setElevation, deactivateStaffPrompt, resetStaffPinPrompt, switchSettingsTab, toggleCostPriceReveal, updateLicensePreview, updatePrinterAvailabilityUi, applyBusinessPreset, switchActiveBusinessProfile, syncCloudUi, openForgotPinPanel, closeForgotPinPanel, submitRecoveryPinReset, submitRecoveryPasswordChange } from './auth.js';
 import { autoPrintEnabled, calculateChange, calculateCreditBalance, clearDeviceSelection, setPosBrandFilter, clearRepairOrder, completeSale, copyRepairRef, customerComboboxInit, editCartQtyPrompt, fillExactAmount, focusImeiForScan, formatPhPhone, loadCustomerSuggestions, loadPosCatalog, newRepairRef, onCustomerNameInput, onDeviceSelected, onPartSearchKeydown, onRepairIntakeInput, printClaimStub, quickAddPart, refreshDraftChip, removeCartItem, renderCartSummary, resetPosFilters, resetRepairCounter, restoreCartRecovery, saveRepairDraft, setPartCategory, setInStockOnly, setPaymentMethod, setPriceTier, toggleRepairNote, renderPartsTable, initScanListeners, resumeRepairDraft, clearRefusedScans, openScanRefusals } from './views/pos.js';
 import { PROFILE_TEMPLATE_SLUGS, archiveInventoryItemPrompt, attachPartCombos, attachSkuWarning, bulkDeleteSelectedPrompt, clearInventorySelection, deleteInventoryItemPrompt, downloadImportTemplate, exportReorderCsv, importCsvFile, loadInventoryTable, matchReorderToSold, openAddPartModal, openAdjustStockModal, openBulkEditModal, openEditPartModal, openImportTemplateModal, openMovementHistory, printBulkSkuLabels, printEditModalLabel, receiveReorderPrompt, setAddItemTemplate, setupInventoryEnhancements, submitAddPart, submitAdjustStock, submitEditPart, triggerCsvImport } from './views/inventory.js';
 import { loadRepairs, wireRepairsView } from './views/repairs.js';
@@ -148,8 +148,11 @@ export function initUxEnhancements() {
     cb.checked = autoPrintEnabled();
     cb.addEventListener('change', () => {
       localStorage.setItem('techparts_autoprint', cb.checked ? '1' : '0');
-      document.querySelectorAll('[data-action="autoprint-set"]').forEach(b =>
-        b.classList.toggle('is-active', (b.dataset.on === '1') === cb.checked));
+      document.querySelectorAll('[data-action="autoprint-set"]').forEach(b => {
+        const active = (b.dataset.on === '1') === cb.checked;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
     });
   }
 
@@ -240,8 +243,11 @@ const ACTIONS = {
   'autoprint-set': el => {
     localStorage.setItem('techparts_autoprint', el.dataset.on);
     const on = el.dataset.on === '1';
-    document.querySelectorAll('[data-action="autoprint-set"]').forEach(b =>
-      b.classList.toggle('is-active', (b.dataset.on === '1') === on));
+    document.querySelectorAll('[data-action="autoprint-set"]').forEach(b => {
+      const active = (b.dataset.on === '1') === on;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
     const receiptToggle = document.getElementById('autoprint-toggle');
     if (receiptToggle) receiptToggle.checked = on;
   },
@@ -294,7 +300,10 @@ const ACTIONS = {
   'sales-more': () => loadSalesHistory(true),
   'reload-audit': () => loadAuditLog(),
   'reload-staff': () => renderStaffPanel(),
-  'close-modal': el => closeModal(el.dataset.modal),
+  'close-modal': el => {
+    if (el.dataset.modal === 'modal-settings') stopPrinterMonitor();
+    closeModal(el.dataset.modal);
+  },
   'ledger-tab': el => switchLedgerTab(el.dataset.tab),
   'view-sale': el => viewSaleDetails(Number(el.dataset.saleId)),
   'open-return': el => openWarrantyReturnModal(Number(el.dataset.saleId)),
@@ -439,10 +448,10 @@ const FEEDBACK_URLS = {
 async function feedbackCopy() {
   const report = await buildFeedbackReport();
   if (!report) return;
-  try {
-    await navigator.clipboard.writeText(`To: ${FEEDBACK_EMAIL}\nSubject: ${report.subject}\n\n${report.body}`);
+  const ok = await copyTextSafe(`To: ${FEEDBACK_EMAIL}\nSubject: ${report.subject}\n\n${report.body}`);
+  if (ok) {
     showToast('Report copied. Paste it into any email or message.', 'success');
-  } catch (_) {
+  } else {
     showToast('Could not reach the clipboard on this browser.', 'error');
   }
 }
@@ -506,11 +515,25 @@ function initFormWiring() {
   // Settings > Printing: the paper preview re-renders as the choice moves.
   on('settings-template', 'change', loadReceiptPreview);
   on('settings-item-rows', 'change', loadReceiptPreview);
-  on('settings-paper-width', 'change', loadReceiptPreview);
+  on('settings-paper-width', 'change', () => { loadReceiptPreview(); updatePrinterAvailabilityUi(); });
+  on('settings-print-mode', 'change', updatePrinterAvailabilityUi);
+  on('settings-printer', 'mousedown', e => { if (e.target?.dataset) e.target.dataset.open = '1'; });
+  on('settings-printer', 'blur', e => {
+    if (e.target?.dataset) e.target.dataset.open = '';
+    if (isPrintingPaneVisible()) loadPrinters({ silent: true });
+  });
+  on('settings-printer', 'change', e => {
+    if (e.target?.dataset) {
+      e.target.dataset.open = '';
+      e.target.dataset.dirty = '1';
+    }
+    updatePrinterAvailabilityUi();
+    if (document.getElementById('settings-paper-width')?.value === 'auto') loadReceiptPreview();
+  });
+  window.addEventListener('focus', () => { if (isPrintingPaneVisible()) loadPrinters({ silent: true }); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && isPrintingPaneVisible()) loadPrinters({ silent: true }); });
   on('settings-business-type', 'change', e => applyBusinessPreset(e.target.value));
   on('topbar-profile-switcher', 'change', e => switchActiveBusinessProfile(e.target.value));
-  on('settings-default-retail-markup', 'input', updateStoreMarkupPreview);
-  on('settings-default-wholesale-markup', 'input', updateStoreMarkupPreview);
 
   on('form-add-part', 'submit', submitAddPart);
   on('form-edit-part', 'submit', submitEditPart);
@@ -674,6 +697,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   // Dashboard data loads lazily via switchTab('dashboard') — it is
   // manager-elevation-gated server-side now.
+  // Check for app updates only after sign-in and outside blocking setup gates.
+  checkForAppUpdates(true);
 
   // Disable browser context menu across kiosk workstation
   window.addEventListener('contextmenu', (e) => e.preventDefault(), { capture: true });
@@ -686,7 +711,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Global Keyboard Shortcuts
   window.addEventListener('keydown', (e) => {
     const isCtrl = e.ctrlKey || e.metaKey;
-    const lowerKey = e.key.toLowerCase();
+    const lowerKey = String(e.key || '').toLowerCase();
 
     // DevTools inspection
     if (e.key === 'F12' || (isCtrl && e.shiftKey && ['i', 'j', 'c'].includes(lowerKey))) {
@@ -1047,12 +1072,14 @@ setInterval(() => { if (S.sessionToken) refreshSyncChip(); }, 30000);
 if (sessionStorage.getItem('techparts_cloud_banner') === '1') {
   document.getElementById('dash-cloud-banner')?.classList.add('hidden');
 }
-checkForAppUpdates(true);
-// Background update check every 30 minutes and on network reconnect
+// Background update check every 30 minutes and on network reconnect (signed-in only)
 setInterval(() => {
-  if (navigator.onLine) checkForAppUpdates(true);
+  if (navigator.onLine && S.sessionToken && !hasBlockingGate()) checkForAppUpdates(true);
 }, 30 * 60 * 1000);
-window.addEventListener('online', () => checkForAppUpdates(true));
+window.addEventListener('online', () => {
+  if (S.sessionToken && !hasBlockingGate()) checkForAppUpdates(true);
+});
+window.addEventListener('tp:pin-setup-done', () => checkForAppUpdates(true));
 
 try {
   if (sessionStorage.getItem('tp_update_complete')) {

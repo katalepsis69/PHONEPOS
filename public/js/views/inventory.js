@@ -1,8 +1,8 @@
 import { S } from '../state.js';
-import { attachCombo, closeModal, confirmModal, describeLoadFailure, escHtml, fmtMoney, formatDateTime, openModal, showSkeleton, showToast } from '../ui.js';
-import { formatCostPrice, hasElevation, isStaff, requireManagerPin, openSettingsModal } from '../auth.js';
+import { attachCombo, closeModal, confirmModal, copyTextSafe, describeLoadFailure, escHtml, fmtMoney, formatDateTime, openModal, showSkeleton, showToast } from '../ui.js';
+import { formatCostPrice, hasElevation, isStaff, requireManagerPin } from '../auth.js';
 import { loadPosCatalog } from './pos.js';
-import { IMPORT_COLUMNS, matchHeaders, parseMoney, parseSku, parseXlsx } from '../importer.js';
+import { IMPORT_COLUMNS, matchHeaders, normalizeHeader, parseMoney, parseSku, parseXlsx, smartDetectSheet } from '../importer.js';
 import { printSkuLabels } from '../receipts.js';
 import { t } from '../i18n.js';
 
@@ -281,12 +281,34 @@ export async function loadInventoryTable() {
   if (showArchived) url += `&include_archived=true`;
 
   let res = null;
+  const unfiltered = !search && !brand && !partType && !lowStock && !showArchived;
   try {
-    res = await fetch(url);
-    if (!res.ok) throw new Error('Inventory request failed');
-    const items = await res.json();
+    let items;
+    if (unfiltered) {
+      let fetchPromise = S._invPendingFetch;
+      if (!fetchPromise) {
+        fetchPromise = fetch(url).then(async r => {
+          if (!r.ok) {
+            const err = new Error('Inventory request failed');
+            err._res = r;
+            throw err;
+          }
+          return r.json();
+        });
+        S._invPendingFetch = fetchPromise;
+      }
+      try {
+        items = await fetchPromise;
+      } finally {
+        if (S._invPendingFetch === fetchPromise) S._invPendingFetch = null;
+      }
+    } else {
+      res = await fetch(url);
+      if (!res.ok) throw new Error('Inventory request failed');
+      items = await res.json();
+    }
     if (request !== inventoryRequest) return;
-    if (!search && !brand && !partType && !lowStock && !showArchived) {
+    if (unfiltered) {
       S.inventoryItems = items;
       refreshInventoryBadge(items);
     }
@@ -296,6 +318,7 @@ export async function loadInventoryTable() {
     if (reorderPanel && !reorderPanel.classList.contains('hidden')) loadReorderPanel();
   } catch (err) {
     if (request !== inventoryRequest) return;
+    res = res || err?._res || null;
     console.error('Failed to load inventory table:', err);
     // If a skeleton is showing (no previous rows to keep), replace it with an
     // honest error state + retry instead of leaving "perpetual loading".
@@ -502,10 +525,10 @@ async function copyReorderList() {
     showToast(t('inv.reorder_empty', 'No parts sold in this window.'), 'info');
     return;
   }
-  try {
-    await navigator.clipboard.writeText(buildReorderText());
+  const ok = await copyTextSafe(buildReorderText());
+  if (ok) {
     showToast(t('inv.reorder_copied', 'Order list copied - paste it to your supplier'), 'success');
-  } catch {
+  } else {
     showToast('Could not copy - check that the page is focused and try again', 'error');
   }
 }
@@ -1155,11 +1178,11 @@ export function setAddItemTemplate(tpl) {
   const titleSpan = document.querySelector('#add-part-title [data-i18n="part.add_title"]');
   if (titleSpan) {
     const titles = {
-      grocery: 'Add Grocery Item',
-      retail: 'Add Product',
-      pc: 'Add PC Component',
-      phone: 'Add Phone Part',
-      service: 'Add Service / Labor'
+      grocery: t('part.add_grocery', 'Add Grocery Item'),
+      retail: t('part.add_retail', 'Add Product'),
+      pc: t('part.add_pc', 'Add PC Component'),
+      phone: t('part.add_phone', 'Add Phone Part'),
+      service: t('part.add_service', 'Add Service / Labor')
     };
     titleSpan.textContent = titles[tpl] || t('part.add_title', 'Add Item');
   }
@@ -1188,33 +1211,6 @@ export function openAddPartModal() {
   if (mode === 'phone' || mode === 'pc' || mode === 'grocery' || mode === 'retail' || mode === 'service') initialTemplate = mode;
   else if (mode === 'hybrid') initialTemplate = currentAddTemplate || 'retail';
   setAddItemTemplate(initialTemplate);
-
-  const costEl = document.getElementById('part-cost');
-  const retailEl = document.getElementById('part-retail');
-  const techEl = document.getElementById('part-tech');
-  if (retailEl) delete retailEl.dataset.autoMarkup;
-  if (techEl) delete techEl.dataset.autoMarkup;
-  if (costEl && retailEl && techEl && !costEl.dataset.markupBound) {
-    costEl.dataset.markupBound = '1';
-    retailEl.addEventListener('input', () => { delete retailEl.dataset.autoMarkup; });
-    techEl.addEventListener('input', () => { delete techEl.dataset.autoMarkup; });
-    costEl.addEventListener('input', () => {
-      const cost = Number(costEl.value);
-      if (!(cost > 0)) return;
-      const retPct = Number(S.shopSettings?.default_retail_markup_pct ?? 50);
-      const whoPct = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
-      if (!retailEl.value || retailEl.dataset.autoMarkup === '1') {
-        retailEl.value = String(Math.round(cost * (1 + (Number.isFinite(retPct) ? retPct : 50) / 100)));
-        retailEl.dataset.autoMarkup = '1';
-      }
-      if (!techEl.value || techEl.dataset.autoMarkup === '1') {
-        techEl.value = String(Math.round(cost * (1 + (Number.isFinite(whoPct) ? whoPct : 20) / 100)));
-        techEl.dataset.autoMarkup = '1';
-      }
-    });
-  }
-  if (retailEl && !retailEl.value) retailEl.dataset.autoMarkup = '1';
-  if (techEl && !techEl.value) techEl.dataset.autoMarkup = '1';
   openModal('modal-add-part');
 }
 
@@ -1553,7 +1549,7 @@ export function parseCsv(rawText) {
 // Only a name column and a quantity are required: brand and part type fall
 // back to "General" server-side, so a sheet missing those columns imports
 // instead of being refused outright (client complaint, 2026-11-14).
-const IMPORT_REQUIRED = ['model_name', 'stock_quantity'];
+const IMPORT_REQUIRED = ['model_name'];
 const IMPORT_PRICE_COLS = ['cost_price', 'price_retail', 'price_technician'];
 let importState = null; // { rows, header } for the mapping preview
 
@@ -1623,49 +1619,51 @@ export function importCsvFile(event) {
   })();
 }
 
-// ---- Import preview: shows auto-matched parts and calculated selling prices.
+// ---- Import preview: shows matched columns and sample rows.
 // Anything the server refuses is reported row-wise; the good rows still land.
 function ensureImportPreviewModal() {
   if (document.getElementById('modal-import-preview')) return;
   document.body.insertAdjacentHTML('beforeend', `
-    <div id="modal-import-preview" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden"
+    <div id="modal-import-preview" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden p-4"
       role="dialog" aria-modal="true" aria-labelledby="import-preview-title">
-      <div class="modal-card w-full max-w-xl">
-        <div class="modal-card__head"><h3 id="import-preview-title" class="modal-card__title">Confirm import</h3></div>
-        <div class="modal-card__body space-y-3">
-          <p id="import-preview-note" class="foot-note"></p>
-          <div id="import-auto-price-tip" class="p-2.5 rounded border border-[var(--line-soft)] bg-[var(--surface-sunken)] text-xs text-[var(--txt-2)] flex items-center justify-between gap-3 flex-wrap">
-            <span id="import-auto-price-tip-text"></span>
-            <button type="button" id="import-settings-btn" class="btn-mini shrink-0 inline-flex items-center gap-1"
-              data-i18n-title="inv.open_store_settings" title="Open Store Settings">
-              <i class="ph ph-gear w-3.5 h-3.5" aria-hidden="true"></i>
-              <span data-i18n="inv.settings_store">Settings &gt; Store</span>
-            </button>
+      <div class="modal-card w-full max-w-2xl">
+        <div class="modal-card__head"><h3 id="import-preview-title" class="modal-card__title" data-i18n="import.preview_title">${escHtml(t('import.preview_title', 'Confirm import'))}</h3></div>
+        <div class="modal-card__body space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p id="import-preview-note" class="foot-note flex-1 min-w-0"></p>
+            <button type="button" id="import-toggle-mapper" class="btn-mini shrink-0" data-i18n="import.adjust_columns">${escHtml(t('import.adjust_columns', 'Adjust columns'))}</button>
           </div>
           <div id="import-missing-warning" class="hidden p-2.5 rounded border text-xs" style="border-color: var(--danger); color: var(--danger);"></div>
+          <div id="import-column-mapper" class="hidden rounded-lg border border-[var(--line-soft)] bg-[var(--surface-2)] px-3 py-2 text-xs space-y-2">
+            <div id="import-mapper-grid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 max-h-40 overflow-y-auto pr-1"></div>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--line-soft)]">
+              <label class="check text-xs cursor-pointer">
+                <input type="checkbox" id="import-map-no-header">
+                <span data-i18n="import.no_header_row">${escHtml(t('import.no_header_row', 'First row is an item (no header row)'))}</span>
+              </label>
+              <button type="button" id="import-download-sample-btn" class="btn-mini" data-i18n="import.choose_template">${escHtml(t('import.choose_template', 'Choose & Download Template'))}</button>
+            </div>
+          </div>
           <div id="import-reimport-warning" class="hidden p-2.5 rounded border text-xs" style="border-color: var(--warn, #d97706); color: var(--warn, #d97706);"></div>
           <div id="import-swap-warning" class="hidden p-2.5 rounded border text-xs flex items-center justify-between gap-2" style="border-color: var(--warn, #d97706); color: var(--warn, #d97706);"></div>
-          <div id="import-table-wrap" class="max-h-48 overflow-auto rounded border border-[var(--line-soft)]">
+          <div id="import-table-wrap" class="max-h-56 overflow-auto rounded border border-[var(--line-soft)]">
             <table id="import-preview-table" class="w-full text-xs"></table>
           </div>
           <div id="import-errors" class="hidden rounded border p-2 max-h-32 overflow-auto" style="border-color: var(--danger);"></div>
           <div id="import-applied" class="hidden rounded border p-2 max-h-32 overflow-auto text-xs" style="border-color: var(--line-soft);"></div>
         </div>
         <div class="modal-card__foot">
-          <button type="button" id="import-preview-cancel" class="btn-quiet">Cancel</button>
-          <button type="button" id="import-preview-ok" class="btn-primary">Import</button>
+          <button type="button" id="import-preview-cancel" class="btn-quiet" data-i18n="import.cancel">${escHtml(t('import.cancel', 'Cancel'))}</button>
+          <button type="button" id="import-preview-ok" class="btn-primary">${escHtml(t('import.submit_default', 'Import'))}</button>
         </div>
       </div>
     </div>`);
 
   document.getElementById('import-preview-cancel').addEventListener('click', () => closeModal('modal-import-preview'));
   document.getElementById('import-preview-ok').addEventListener('click', applyImport);
-  document.getElementById('import-settings-btn')?.addEventListener('click', () => {
-    closeModal('modal-import-preview');
-    openSettingsModal('store');
-    setTimeout(() => {
-      document.getElementById('settings-default-retail-markup')?.focus();
-    }, 150);
+  document.getElementById('import-download-sample-btn')?.addEventListener('click', () => openImportTemplateModal());
+  document.getElementById('import-toggle-mapper')?.addEventListener('click', () => {
+    document.getElementById('import-column-mapper')?.classList.toggle('hidden');
   });
   const modal = document.getElementById('modal-import-preview');
   modal.addEventListener('keydown', e => {
@@ -1679,8 +1677,6 @@ function ensureImportPreviewModal() {
 export function renderImportPreviewTable() {
   if (!importState) return;
   const { rows, auto } = importState;
-  const retPct = Number(S.shopSettings?.default_retail_markup_pct ?? 50);
-  const whoPct = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
   const dataRows = importState.hasHeader === false ? rows : rows.slice(1);
   const swapBox = document.getElementById('import-swap-warning');
   if (swapBox) {
@@ -1691,6 +1687,10 @@ export function renderImportPreviewTable() {
       swapBox.classList.remove('hidden');
       swapBox.querySelector('#import-swap-btn')?.addEventListener('click', () => {
         [importState.auto.brand, importState.auto.model_name] = [importState.auto.model_name, importState.auto.brand];
+        const bSel = document.getElementById(`import-col-map-${importState.auto.brand}`);
+        const mSel = document.getElementById(`import-col-map-${importState.auto.model_name}`);
+        if (bSel) bSel.value = 'brand';
+        if (mSel) mSel.value = 'model_name';
         renderImportPreviewTable();
       });
     } else {
@@ -1704,20 +1704,7 @@ export function renderImportPreviewTable() {
     for (const [col, idx] of Object.entries(auto)) {
       if (idx !== -1) obj[col] = String(r[idx] ?? '').trim();
     }
-    const cost = Number(obj.cost_price || 0);
-    let ret = obj.price_retail, who = obj.price_technician;
-    let retAuto = false, whoAuto = false;
-    if (cost > 0) {
-      if (!ret || Number(ret) === 0) {
-        ret = Math.round(cost * (1 + retPct / 100));
-        retAuto = true;
-      }
-      if (!who || Number(who) === 0) {
-        who = Math.round(cost * (1 + whoPct / 100));
-        whoAuto = true;
-      }
-    }
-    return { ...obj, ret, who, retAuto, whoAuto };
+    return obj;
   });
 
   const laneLabels = {
@@ -1751,8 +1738,8 @@ export function renderImportPreviewTable() {
           <td class="px-2 py-1">${escHtml(p.model_name || p.item_name || '-')}</td>
           <td class="px-2 py-1">${escHtml(p.part_type || p.category || '-')}</td>
           <td class="px-2 py-1 font-mono">${p.cost_price ? '₱' + escHtml(p.cost_price) : '-'}</td>
-          <td class="px-2 py-1 font-mono">${p.ret ? '₱' + escHtml(p.ret) + (p.retAuto ? ' <span class="tag tag--quiet text-xs">auto</span>' : '') : '-'}</td>
-          <td class="px-2 py-1 font-mono">${p.who ? '₱' + escHtml(p.who) + (p.whoAuto ? ' <span class="tag tag--quiet text-xs">auto</span>' : '') : '-'}</td>
+          <td class="px-2 py-1 font-mono">${p.price_retail ? '₱' + escHtml(p.price_retail) : '-'}</td>
+          <td class="px-2 py-1 font-mono">${p.price_technician ? '₱' + escHtml(p.price_technician) : '-'}</td>
           <td class="px-2 py-1 font-mono">${escHtml(p.stock_quantity || '0')}</td>
           <td class="px-2 py-1 font-mono">${hasAlert ? escHtml(p.min_stock_alert) : '3 <span class="tag tag--quiet text-xs">default</span>'}</td>
         </tr>`;
@@ -1760,157 +1747,189 @@ export function renderImportPreviewTable() {
     </tbody>`;
 }
 
-export function openImportPreview(rows) {
-  if (!Array.isArray(rows) || rows.length < 1) {
+const IMPORT_HEADER_MAP_KEY = 'techparts_import_header_map';
+const IMPORT_MAP_FIELDS = [
+  ['model_name', 'Item / Model *'],
+  ['stock_quantity', 'Stock Count *'],
+  ['brand', 'Brand'],
+  ['part_type', 'Part Type / Category'],
+  ['sku_barcode', 'SKU / Barcode'],
+  ['cost_price', 'Capital'],
+  ['price_retail', 'Retail Price'],
+  ['price_technician', 'Wholesale Price'],
+  ['min_stock_alert', 'Low Stock Alert'],
+  ['supplier', 'Supplier'],
+  ['location', 'Location'],
+  ['uom', 'Unit (UOM)']
+];
+
+function loadSavedHeaderMap() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(IMPORT_HEADER_MAP_KEY) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch (_) { return {}; }
+}
+
+function saveHeaderMap(headerRow, auto, hasHeader) {
+  if (!hasHeader || !Array.isArray(headerRow)) return;
+  try {
+    const saved = loadSavedHeaderMap();
+    for (const [col] of IMPORT_MAP_FIELDS) {
+      const idx = auto[col];
+      if (idx == null || idx === -1) continue;
+      const n = normalizeHeader(headerRow[idx]);
+      if (n) saved[n] = col;
+    }
+    localStorage.setItem(IMPORT_HEADER_MAP_KEY, JSON.stringify(saved));
+  } catch (_) {}
+}
+
+export function openImportPreview(rawRows) {
+  if (!Array.isArray(rawRows) || rawRows.length < 1) {
     showToast('The file has no data rows', 'error');
     return;
   }
-  const hasRequired = map => (map.model_name !== -1 || (map.item_name != null && map.item_name !== -1)) && map.stock_quantity !== -1;
-  let header = Array.from(rows[0], h => String(h ?? '').trim());
-  let auto = matchHeaders(header);
-
-  // Skip leading title/banner rows if an actual header row sits within the first 10 rows.
-  if (!hasRequired(auto) && rows.length > 1) {
-    const scanLimit = Math.min(rows.length, 10);
-    for (let i = 1; i < scanLimit; i++) {
-      const candidate = Array.from(rows[i], h => String(h ?? '').trim());
-      const candMap = matchHeaders(candidate);
-      if (hasRequired(candMap)) {
-        rows = rows.slice(i);
-        header = candidate;
-        auto = candMap;
-        break;
-      }
-    }
-  }
+  const savedMap = loadSavedHeaderMap();
+  const detected = smartDetectSheet(rawRows, savedMap);
+  const { rows, header, auto, hasHeader } = detected;
 
   ensureImportPreviewModal();
   const errBox = document.getElementById('import-errors');
   if (errBox) { errBox.innerHTML = ''; errBox.classList.add('hidden'); }
   importState = { rows, header, op_id: crypto.randomUUID(), applied: false };
   importState.auto = auto;
-  importState.hasHeader = true;
+  importState.hasHeader = hasHeader;
 
-  const missing = IMPORT_REQUIRED.filter(col => {
-    if (col === 'model_name' && auto.item_name != null && auto.item_name !== -1) return false;
-    return auto[col] === -1;
-  });
   const warnBox = document.getElementById('import-missing-warning');
   const swapBox = document.getElementById('import-swap-warning');
   const tableWrap = document.getElementById('import-table-wrap');
-  const tipBox = document.getElementById('import-auto-price-tip');
   const okBtn = document.getElementById('import-preview-ok');
+  const mapperWrap = document.getElementById('import-column-mapper');
+  const mapperGrid = document.getElementById('import-mapper-grid');
+  const noHeaderCb = document.getElementById('import-map-no-header');
+  const appliedBox = document.getElementById('import-applied');
+  const reimportBox = document.getElementById('import-reimport-warning');
+  if (appliedBox) { appliedBox.innerHTML = ''; appliedBox.classList.add('hidden'); }
 
-  const retPct = Number(S.shopSettings?.default_retail_markup_pct ?? 50);
-  const whoPct = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
-  const tipMsg = (t('inv.import_auto_note', 'Blank prices use store markup (%s% retail, %s% wholesale) for new parts, and for existing parts when their capital changed. Set in Settings > Store.'))
-    .replace('%s', retPct).replace('%s', whoPct);
-  const tipTextEl = document.getElementById('import-auto-price-tip-text');
-  if (tipTextEl) tipTextEl.textContent = tipMsg;
+  const colCount = Math.max(header.length, ...(rows.slice(0, 10).map(r => r.length)));
+  const fieldForCol = colIdx => {
+    for (const [k] of IMPORT_MAP_FIELDS) {
+      if (importState.auto[k] === colIdx) return k;
+    }
+    return '';
+  };
+  const buildFieldOpts = (selectedField) => {
+    const opts = [`<option value=""${!selectedField ? ' selected' : ''}>(Ignore column)</option>`];
+    for (const [k, label] of IMPORT_MAP_FIELDS) {
+      opts.push(`<option value="${k}"${selectedField === k ? ' selected' : ''}>${escHtml(label)}</option>`);
+    }
+    return opts.join('');
+  };
 
-  if (missing.length > 0) {
-    const colCount = Math.max(header.length, ...(rows.slice(0, 5).map(r => r.length)));
-    const colLabel = idx => {
-      const letter = String.fromCharCode(65 + (idx % 26));
-      const sample = String(rows[0]?.[idx] ?? '').trim();
-      return sample ? `Col ${letter}: ${sample.slice(0, 28)}` : `Col ${letter} (empty)`;
-    };
-    const buildOpts = (selectedIdx, emptyLabel) => {
-      const opts = emptyLabel ? [`<option value="-1"${selectedIdx === -1 ? ' selected' : ''}>${escHtml(emptyLabel)}</option>`] : [];
-      for (let i = 0; i < colCount; i++) {
-        opts.push(`<option value="${i}"${selectedIdx === i ? ' selected' : ''}>${escHtml(colLabel(i))}</option>`);
+  if (mapperGrid) {
+    const items = [];
+    for (let i = 0; i < colCount; i++) {
+      const letter = String.fromCharCode(65 + (i % 26));
+      const sample = String(rows[0]?.[i] ?? '').trim();
+      const title = sample ? `Col ${letter}: ${sample.slice(0, 26)}` : `Col ${letter}`;
+      items.push(`
+        <label class="text-[11px] block">
+          <span class="block font-semibold mb-0.5 text-[var(--txt-2)] truncate" title="${escHtml(sample)}">${escHtml(title)}</span>
+          <select id="import-col-map-${i}" data-col-idx="${i}" class="select-sm w-full text-xs">${buildFieldOpts(fieldForCol(i))}</select>
+        </label>`);
+    }
+    mapperGrid.innerHTML = items.join('');
+  }
+  if (noHeaderCb) noHeaderCb.checked = !hasHeader;
+
+  const updateMissingAndPreview = () => {
+    const dataLen = importState.hasHeader ? rows.length - 1 : rows.length;
+    const missing = IMPORT_REQUIRED.filter(col => {
+      if (col === 'model_name' && importState.auto.item_name != null && importState.auto.item_name !== -1) return false;
+      return importState.auto[col] === -1;
+    });
+    const ready = missing.length === 0 && dataLen > 0;
+    if (warnBox) {
+      if (missing.length > 0) {
+        warnBox.innerHTML = `<p class="font-semibold">Pick which spreadsheet column is the Item / Model Name below.</p>`;
+        warnBox.classList.remove('hidden');
+      } else {
+        warnBox.innerHTML = '';
+        warnBox.classList.add('hidden');
       }
-      return opts.join('');
-    };
-    const missingNames = { model_name: 'Item Name or Device / Model', stock_quantity: 'Stock Count' };
-    const missingLabels = missing.map(m => missingNames[m] || m.replace(/_/g, ' ')).join(', ');
-    const detectedList = header.map((h, i) => `${String.fromCharCode(65 + (i % 26))}: "${h || '(blank)'}"`).join(', ');
-
-    warnBox.innerHTML = `
-      <p class="font-semibold">Auto-match missing: ${escHtml(missingLabels)}</p>
-      <p class="mt-0.5 text-[11px] opacity-90">Row 1 columns: ${escHtml(detectedList || 'none')}</p>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2">
-        <label class="text-[11px] block">
-          <span class="block font-semibold mb-0.5">Device / Model *</span>
-          <select id="import-map-model" class="select-sm w-full text-xs">${buildOpts(auto.model_name, 'Pick column...')}</select>
-        </label>
-        <label class="text-[11px] block">
-          <span class="block font-semibold mb-0.5">Retail Price</span>
-          <select id="import-map-retail" class="select-sm w-full text-xs">${buildOpts(auto.price_retail, 'None (skip / auto)')}</select>
-        </label>
-        <label class="text-[11px] block">
-          <span class="block font-semibold mb-0.5">Stock Count</span>
-          <select id="import-map-stock" class="select-sm w-full text-xs">${buildOpts(auto.stock_quantity, 'Default to 0')}</select>
-        </label>
-      </div>
-      <div class="flex flex-wrap items-center justify-between gap-2 mt-2">
-        <label class="check text-xs cursor-pointer">
-          <input type="checkbox" id="import-map-no-header">
-          <span>First row is an item (no header row)</span>
-        </label>
-        <button type="button" id="import-download-sample-btn" class="btn-mini">Choose &amp; Download Template</button>
-      </div>
-    `;
-    warnBox.classList.remove('hidden');
-    warnBox.querySelector('#import-download-sample-btn')?.addEventListener('click', () => openImportTemplateModal());
-
-    const syncManualMapping = () => {
-      importState.auto.model_name = Number(document.getElementById('import-map-model')?.value ?? -1);
-      importState.auto.price_retail = Number(document.getElementById('import-map-retail')?.value ?? -1);
-      importState.auto.stock_quantity = Number(document.getElementById('import-map-stock')?.value ?? -1);
-      importState.hasHeader = !document.getElementById('import-map-no-header')?.checked;
-      const dataLen = importState.hasHeader ? rows.length - 1 : rows.length;
-      const ready = importState.auto.model_name !== -1 && dataLen > 0;
-      tableWrap.classList.toggle('hidden', !ready);
-      tipBox.classList.toggle('hidden', !ready);
-      if (ready) {
-        renderImportPreviewTable();
+    }
+    if (tableWrap) tableWrap.classList.toggle('hidden', !ready);
+    if (reimportBox) {
+      const sliceStart = importState.hasHeader ? 1 : 0;
+      const overlap = ready ? lastImportOverlap(importKeysFromRaw(rows.slice(sliceStart), importState.auto)) : null;
+      if (overlap) {
+        reimportBox.textContent = `${overlap.count} row(s) match your previous import (${overlap.when}). Quantity is ADDED to current stock: if those rows already landed, remove them from the sheet or set their quantity to 0, or stock doubles.`;
+        reimportBox.classList.remove('hidden');
+      } else {
+        reimportBox.textContent = '';
+        reimportBox.classList.add('hidden');
+      }
+    }
+    if (ready) {
+      renderImportPreviewTable();
+      if (!importState.applied) {
         okBtn.disabled = false;
         okBtn.textContent = `Import ${dataLen} part(s)`;
-      } else {
-        document.getElementById('import-preview-note').textContent = `${dataLen} data row(s) detected.`;
-        okBtn.disabled = true;
-        okBtn.textContent = 'Select columns';
       }
-    };
-    ['import-map-model', 'import-map-retail', 'import-map-stock', 'import-map-no-header'].forEach(id => {
-      document.getElementById(id)?.addEventListener('change', syncManualMapping);
+    } else {
+      if (swapBox) { swapBox.innerHTML = ''; swapBox.classList.add('hidden'); }
+      document.getElementById('import-preview-note').textContent = dataLen > 0
+        ? `${dataLen} data row(s) detected. Choose the Item / Model column below.`
+        : 'No data rows found in this file.';
+      if (!importState.applied) {
+        okBtn.disabled = true;
+        okBtn.textContent = t('import.select_column', 'Select column');
+      }
+    }
+  };
+
+  if (mapperGrid) {
+    mapperGrid.querySelectorAll('select[data-col-idx]').forEach(sel => {
+      sel.addEventListener('change', () => {
+        const colIdx = Number(sel.dataset.colIdx);
+        const chosenField = sel.value;
+        // Clear previous assignment pointing to this spreadsheet column
+        for (const [k] of IMPORT_MAP_FIELDS) {
+          if (importState.auto[k] === colIdx) importState.auto[k] = -1;
+        }
+        // If another dropdown held this field, clear it cleanly so mappings stay 1-to-1
+        if (chosenField) {
+          for (const other of mapperGrid.querySelectorAll('select[data-col-idx]')) {
+            if (other !== sel && other.value === chosenField) other.value = '';
+          }
+          importState.auto[chosenField] = colIdx;
+        }
+        saveHeaderMap(header, importState.auto, importState.hasHeader);
+        updateMissingAndPreview();
+      });
     });
-    if (swapBox) { swapBox.innerHTML = ''; swapBox.classList.add('hidden'); }
-    okBtn.onclick = null;
-    syncManualMapping();
-    openModal('modal-import-preview');
-    return;
+  }
+  if (noHeaderCb) {
+    noHeaderCb.onchange = () => {
+      importState.hasHeader = !noHeaderCb.checked;
+      updateMissingAndPreview();
+    };
   }
 
-  if (rows.length < 2) {
+  const initialMissing = IMPORT_REQUIRED.filter(col => {
+    if (col === 'model_name' && auto.item_name != null && auto.item_name !== -1) return false;
+    return auto[col] === -1;
+  });
+  // Keep the column mapper tucked away unless required matching failed.
+  if (mapperWrap) mapperWrap.classList.toggle('hidden', initialMissing.length === 0);
+
+  if (rows.length < 2 && hasHeader && !initialMissing.length) {
     showToast('The file has no data rows', 'error');
     return;
   }
 
-  warnBox.classList.add('hidden');
-  tableWrap.classList.remove('hidden');
-  tipBox.classList.remove('hidden');
-
-  const appliedBox = document.getElementById('import-applied');
-  if (appliedBox) { appliedBox.innerHTML = ''; appliedBox.classList.add('hidden'); }
-  const reimportBox = document.getElementById('import-reimport-warning');
-  if (reimportBox) {
-    const overlap = lastImportOverlap(importKeysFromRaw(rows.slice(1), auto));
-    if (overlap) {
-      reimportBox.textContent = `${overlap.count} row(s) match your previous import (${overlap.when}). Quantity is ADDED to current stock: if those rows already landed, remove them from the sheet or set their quantity to 0, or stock doubles.`;
-      reimportBox.classList.remove('hidden');
-    } else {
-      reimportBox.textContent = '';
-      reimportBox.classList.add('hidden');
-    }
-  }
-
-  renderImportPreviewTable();
-
-  okBtn.disabled = false;
-  okBtn.textContent = `Import ${rows.length - 1} part(s)`;
   okBtn.onclick = null;
+  updateMissingAndPreview();
   openModal('modal-import-preview');
 }
 
@@ -1935,6 +1954,7 @@ async function applyImport() {
         let v = String(r[hdrIdx] ?? '').trim();
         if (v === '') continue;
         if (IMPORT_PRICE_COLS.includes(col)) v = parseMoney(v);
+        else if (col === 'stock_quantity') v = v.replace(/\s*(?:pcs?|pieces?|units?|ea)\s*$/i, '').trim();
         else if (col === 'sku_barcode') v = parseSku(v);
         else if (col === 'profile') v = v.toLowerCase();
         obj[col] = v;
@@ -1954,18 +1974,12 @@ async function applyImport() {
   btn.textContent = 'Importing…';
   importInFlight = true;
   try {
-    const retailMarkup = Number(S.shopSettings?.default_retail_markup_pct ?? 50);
-    const wholesaleMarkup = Number(S.shopSettings?.default_wholesale_markup_pct ?? 20);
-
     const res = await fetch('/api/inventory/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         rows,
-        op_id: importState.op_id,
-        auto_price: true,
-        retail_markup: retailMarkup,
-        wholesale_markup: wholesaleMarkup
+        op_id: importState.op_id
       })
     });
     const data = await res.json().catch(() => ({}));
@@ -2025,43 +2039,43 @@ export function triggerCsvImport() {
 function ensureImportTemplateModal() {
   if (document.getElementById('modal-import-template')) return;
   document.body.insertAdjacentHTML('beforeend', `
-    <div id="modal-import-template" class="modal-backdrop fixed inset-0 z-[92] flex items-center justify-center hidden p-4"
+    <div id="modal-import-template" class="modal-backdrop fixed inset-0 z-[93] flex items-center justify-center hidden p-4"
       role="dialog" aria-modal="true" aria-labelledby="import-template-title">
       <div class="modal-card w-full max-w-md">
         <div class="modal-card__head">
-          <h3 id="import-template-title" class="modal-card__title"><i class="ph ph-file-csv w-4 h-4"></i> Choose Import Template</h3>
+          <h3 id="import-template-title" class="modal-card__title"><i class="ph ph-file-csv w-4 h-4"></i> <span data-i18n="import.tpl_title">${escHtml(t('import.tpl_title', 'Choose Import Template'))}</span></h3>
           <button type="button" id="import-template-x" class="modal-card__x" aria-label="Close">
             <i class="ph ph-x w-4 h-4"></i>
           </button>
         </div>
         <form id="form-import-template" class="modal-card__body space-y-2.5">
-          <p class="foot-note">Select a CSV template to download and fill in Excel or Google Sheets.</p>
+          <p class="foot-note" data-i18n="import.tpl_hint">${escHtml(t('import.tpl_hint', 'Select a CSV template to download and fill in Excel or Google Sheets.'))}</p>
           <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
             <input type="radio" name="import-template-choice" value="simple" checked class="mt-1 shrink-0">
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="text-xs font-semibold text-[var(--txt)]">1. Simple 3-Column Sheet</span>
-                <span class="tag tag--pos text-[11px]">Default</span>
+                <span class="text-xs font-semibold text-[var(--txt)]" data-i18n="import.tpl_simple_title">${escHtml(t('import.tpl_simple_title', '1. Simple 3-Column Sheet'))}</span>
+                <span class="tag tag--pos text-[11px]" data-i18n="import.tpl_default_tag">${escHtml(t('import.tpl_default_tag', 'Default'))}</span>
               </div>
-              <p class="foot-note font-mono">Device / Model · Retail Price · Stock Count</p>
-              <p class="foot-note">Fastest way to list items, retail prices, and stock counts.</p>
+              <p class="foot-note font-mono" data-i18n="import.tpl_simple_cols">${escHtml(t('import.tpl_simple_cols', 'Device / Model · Retail Price · Stock Count'))}</p>
+              <p class="foot-note" data-i18n="import.tpl_simple_desc">${escHtml(t('import.tpl_simple_desc', 'Fastest way to list items, retail prices, and stock counts.'))}</p>
             </div>
           </label>
           <label class="flex items-start gap-3 p-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px]">
             <input type="radio" name="import-template-choice" value="full" class="mt-1 shrink-0">
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="text-xs font-semibold text-[var(--txt)]">2. Full Store Template</span>
+                <span class="text-xs font-semibold text-[var(--txt)]" data-i18n="import.tpl_full_title">${escHtml(t('import.tpl_full_title', '2. Full Store Template'))}</span>
                 <span id="import-template-full-badge" class="tag text-[11px]"></span>
               </div>
               <p id="import-template-full-cols" class="foot-note font-mono break-words"></p>
-              <p class="foot-note">Includes Brand, Capital, Wholesale Price, Barcode, Supplier, and Shelf / Bin.</p>
+              <p class="foot-note" data-i18n="import.tpl_full_desc">${escHtml(t('import.tpl_full_desc', 'Includes Brand, Capital, Wholesale Price, Barcode, Supplier, and Shelf / Bin.'))}</p>
             </div>
           </label>
           <div class="modal-card__foot px-0 pb-0 pt-2">
-            <button type="button" id="import-template-cancel" class="btn-quiet">Cancel</button>
+            <button type="button" id="import-template-cancel" class="btn-quiet" data-i18n="import.cancel">${escHtml(t('import.cancel', 'Cancel'))}</button>
             <button type="submit" id="import-template-download" class="btn-primary">
-              <i class="ph ph-download-simple w-3.5 h-3.5"></i> Download CSV
+              <i class="ph ph-download-simple w-3.5 h-3.5"></i> <span data-i18n="import.tpl_download">${escHtml(t('import.tpl_download', 'Download CSV'))}</span>
             </button>
           </div>
         </form>
@@ -2182,11 +2196,11 @@ export function openEditPartModal(id) {
   const titleSpan = document.querySelector('#edit-part-title [data-i18n="part.edit_title"]');
   if (titleSpan) {
     const editTitles = {
-      grocery: 'Edit Grocery Item',
-      retail: 'Edit Product',
-      pc: 'Edit PC Component',
-      phone: 'Edit Phone Part',
-      service: 'Edit Service / Labor'
+      grocery: t('part.edit_grocery', 'Edit Grocery Item'),
+      retail: t('part.edit_retail', 'Edit Product'),
+      pc: t('part.edit_pc', 'Edit PC Component'),
+      phone: t('part.edit_phone', 'Edit Phone Part'),
+      service: t('part.edit_service', 'Edit Service / Labor')
     };
     titleSpan.textContent = editTitles[tpl] || t('part.edit_title', 'Edit Item');
   }
@@ -2319,6 +2333,7 @@ export async function submitEditPart(e) {
       // resurrecting sold units.
       if (res.status === 409) {
         showToast(data.error || 'Stock changed; reopening the part with the current shelf count.', 'error');
+        await loadInventoryTable();
         closeModal('modal-edit-part');
         openEditPartModal(id);
         return;
@@ -2354,7 +2369,6 @@ function ensureBulkEditModal() {
   actionSel.addEventListener('change', () => {
     const act = actionSel.value;
     document.getElementById('bulk-panel-adjust-price').classList.toggle('hidden', act !== 'adjust_price');
-    document.getElementById('bulk-panel-recalculate').classList.toggle('hidden', act !== 'recalculate_markup');
     document.getElementById('bulk-panel-fields').classList.toggle('hidden', act !== 'update_fields');
     document.getElementById('bulk-panel-archive').classList.toggle('hidden', act !== 'archive' && act !== 'unarchive');
     document.getElementById('bulk-panel-delete').classList.toggle('hidden', act !== 'delete');
@@ -2412,17 +2426,6 @@ async function submitBulkEdit(e) {
     params.target = document.getElementById('bulk-price-target').value;
     params.mode = document.getElementById('bulk-price-mode').value;
     params.value = Number(rawVal);
-  } else if (action === 'recalculate_markup') {
-    const rawRet = document.getElementById('bulk-retail-markup').value.trim();
-    const rawWho = document.getElementById('bulk-wholesale-markup').value.trim();
-    const ret = Number(rawRet);
-    const who = Number(rawWho);
-    if (!rawRet || !Number.isFinite(ret) || ret < 0 || !rawWho || !Number.isFinite(who) || who < 0) {
-      showToast('Enter non-negative markup percentages', 'error');
-      return;
-    }
-    params.retail_markup = ret;
-    params.wholesale_markup = who;
   } else if (action === 'update_fields') {
     const sup = document.getElementById('bulk-supplier').value.trim();
     const loc = document.getElementById('bulk-location').value.trim();
@@ -2476,8 +2479,6 @@ async function submitBulkEdit(e) {
       showToast(t('bulk.replayed', 'Bulk edit was already applied (duplicate submit)'), 'success');
     } else if (action === 'delete') {
       showToast(`Deleted ${data.updated} item(s).`, 'success');
-    } else if (data.updated === 0 && action === 'recalculate_markup') {
-      showToast(t('bulk.no_updated', 'No parts were updated (selected parts may have zero cost price)'), 'warning');
     } else {
       showToast(`${t('bulk.applied', 'Bulk edit applied to')} ${data.updated} ${t('bulk.parts_count', 'part(s)')}`, 'success');
     }
@@ -2505,11 +2506,6 @@ export function openBulkEditModal() {
   bulkEditOpId = crypto.randomUUID();
   const badge = document.getElementById('bulk-edit-badge');
   if (badge) badge.textContent = `${ids.length} ${t('common.selected', 'selected')}`;
-
-  const retInput = document.getElementById('bulk-retail-markup');
-  const whoInput = document.getElementById('bulk-wholesale-markup');
-  if (retInput) retInput.value = S.shopSettings.default_retail_markup_pct ?? 50;
-  if (whoInput) whoInput.value = S.shopSettings.default_wholesale_markup_pct ?? 20;
 
   document.getElementById('bulk-action-type').value = 'adjust_price';
   document.getElementById('bulk-action-type').dispatchEvent(new Event('change'));

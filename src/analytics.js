@@ -589,10 +589,19 @@ function getDeadStock(db, period = '30d', refDate = null, fromDate = null) {
 // window's velocity drops under 14 days. Zero velocity never triggers a
 // reorder by itself: stock that never sells is dead stock, not a buy signal.
 function getReorderList(db, period = '30d', refDate = null, fromDate = null) {
-  const days = PERIOD_DAYS[period] || PERIOD_DAYS['30d'];
   const today = reportEndDate(db, refDate);
+  let start;
+  let days;
+  if (fromDate) {
+    start = reportEndDate(db, fromDate);
+    if (start > today) throw new Error('Custom start date must be on or before the end date');
+    days = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86400000) + 1;
+  } else {
+    days = PERIOD_DAYS[period] || PERIOD_DAYS['30d'];
+    start = addLocalDays(db, today, -(days - 1));
+  }
   const mode = activeBusinessType(db);
-  const W = windowAnd('s.created_at', fromDate || addLocalDays(db, today, -(days - 1)), today);
+  const W = windowAnd('s.created_at', start, today);
   const rows = db.prepare(`
     SELECT i.id, i.brand, i.model_name, i.part_type, i.item_name, i.category, i.allow_fractional, i.profile,
            i.cost_price, i.stock_quantity, i.min_stock_alert,

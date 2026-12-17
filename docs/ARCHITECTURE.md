@@ -62,6 +62,8 @@ phone-repair-pos/
 │   ├── sales.js               # POS transactions, labor items, cart checkout
 │   ├── credits.js             # Customer ledger ("Utang") and FIFO settlement
 │   ├── returns.js             # Warranty claims, RMA records, stock refunds
+│   ├── repairs.js             # Repair ticket intake and bench status lifecycle
+│   ├── expenses.js            # Operating expense ledger (P&L)
 │   ├── shifts.js              # Cashier shifts, opening float, variance
 │   ├── reconcile.js           # Day close, drawer buckets, signed-period lookup
 │   ├── analytics.js           # Daily financial metrics, profit, and valuation

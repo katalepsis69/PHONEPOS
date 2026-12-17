@@ -51,7 +51,7 @@ sequenceDiagram
 
 ### 1.3 Setting Isolation (`PRIVATE_SETTINGS`)
 To prevent unauthorized privilege escalation through settings API endpoints:
-- `PRIVATE_SETTINGS = new Set(['manager_pin_hash', 'license_key', 'pin_failed_attempts', 'pin_lockout_until', 'report_pin_failed_attempts', 'report_pin_lockout_until', 'report_token', 'report_token_expires_at', 'counter_session_secret', 'sync_token'])`.
+- `PRIVATE_SETTINGS = new Set(['manager_pin_hash', 'license_key', 'pin_failed_attempts', 'pin_lockout_until', 'report_pin_failed_attempts', 'report_pin_lockout_until', 'recovery_password_hash', 'recovery_failed_attempts', 'recovery_lockout_until', 'report_token', 'report_token_expires_at', 'counter_session_secret', 'sync_token', 'trial_seal_secret'])`.
 - `GET /api/settings` automatically strips private security keys from the payload. Staff sessions additionally never see `sync_url` or `sync_shop_id` (the VPS address is infrastructure detail).
 - `POST /api/settings` rejects any attempt to overwrite these keys.
 - A `sync_url` saved here must be https, must not be a private literal, and must not resolve to a private address (checked at save time only).
@@ -115,8 +115,10 @@ $$\text{License Key} = \text{Base64URL}(\text{Payload JSON}) + \text{"."} + \tex
 
 The shipped `.exe` is trial-ware: 14 days of full function from first run, then every
 `/api/` endpoint except `/api/auth/login`, `/api/auth/change-pin`,
-`/api/license/status`, `/api/license/activate`, `/api/system/shutdown`,
-`/api/system/heartbeat`, `/api/system/update/check` and `/api/system/update/apply`
+`/api/auth/recovery-status`, `/api/auth/recover-pin`, `/api/license/status`,
+`/api/license/activate`, `/api/system/shutdown`, `/api/system/heartbeat`,
+`/api/system/update/check`, `/api/system/update/progress`, and
+`/api/system/update/apply`
 returns **HTTP 402 Payment Required**. Static files stay
 ungated so the lock screen loads, and the exempted routes still authenticate
 internally. Customer data is never deleted; activation restores access

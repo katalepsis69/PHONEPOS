@@ -122,6 +122,10 @@ Stores the phone repair parts catalog, barcode mapping, dual-tier pricing, and s
 | `min_stock_alert` | `INTEGER` | `NOT NULL` | `3` | Threshold to trigger low-stock warning |
 | `allow_fractional` | `INTEGER` | `NOT NULL` | `0` | `1` when the part sells in fractional quantities (e.g. by length/weight); the quantity columns then carry 3-decimal REAL values (sale_items.quantity, warranty_returns.quantity, stock_movements.delta share the same NUMERIC affinity) |
 | `track_serial` | `INTEGER` | `NOT NULL` | `0` | `1` when the part tracks serial numbers |
+| `item_name` | `TEXT` | - | `NULL` | Unified item display name used for generalized/multi-profile items |
+| `category` | `TEXT` | `NOT NULL` | `''` | Optional item category label |
+| `uom` | `TEXT` | `NOT NULL` | `'pcs'` | Unit of measure (for example `pcs`, `m`, `kg`) |
+| `profile` | `TEXT` | `NOT NULL` | `''` | Store-profile lane (`''` shared across lanes, or stamped from `business_type`) |
 | `supplier` | `TEXT` | `NOT NULL` | `''` | Supplier name (free text) |
 | `location` | `TEXT` | `NOT NULL` | `''` | Physical location (shelf or bin label) |
 | `archived` | `INTEGER` | `NOT NULL` | `0` | `1` when archived: hidden from the shelf, kept for history |
@@ -223,9 +227,18 @@ Key-value store for shop branding, thermal receipt config, manager auth hash, an
 | `warranty_days` | `'7'` | Default warranty duration |
 | `warranty_policy_text`| `'7 Days Test Warranty for LCDs & Batteries...'` | Terms printed at bottom of receipt |
 | `shop_footer_note` | `'Thank you for your business!...'` | Receipt footer message |
+| `business_type` | `'hybrid'` | Active store profile (`phone`, `pc`, `grocery`, `retail`, `service`, `hybrid`) |
+| `enable_service_bench` | `'1'` | Toggle Repair Bench UI and workflows |
+| `enable_fractional_qty` | `'1'` | Allow fractional quantity parts |
+| `enable_serial_tracking` | `'1'` | Allow serial/IMEI tracking |
+| `receipt_template` | `'standard'` | Receipt slip template layout |
+| `receipt_item_rows` | `'auto'` | Receipt item row mode (`auto` or `one_line`) |
 | `license_key` | `''` | Ed25519 cryptographic activation key |
 | `manager_pin_hash` | PBKDF2-HMAC-SHA-256 record | Salted manager security PIN; legacy SHA-256 rows upgrade after login |
 | `settle_elevation_threshold` | `'500'` | Collections above this amount need manager elevation |
+| `first_run_ts` | ISO-Z timestamp | First-run timestamp starting the 14-day trial |
+| `last_seen_ts` | ISO-Z timestamp | Monotonic high-water clock timestamp |
+| `trial_compromised` | `'0'` | `'1'` if clock rollback or tamper was detected |
 
 ---
 
@@ -295,7 +308,7 @@ Defined in `src/db.js`; read `src/sync.js` and `src/server.js` for the write pat
 The VPS holds its own SQLite database (`cloud.db`) with two tables:
 
 - `shops` - one row per paired register: `shop_id` (the workstation's stable id), `store_id` (tenant), `shop_name`, `first_seen`, `last_seen` (refreshed by every push and by the empty-batch heartbeat).
-- `shop_rows` - the mirror itself, keyed `PRIMARY KEY (shop_id, table_name, local_id)`: `table_name` (the ten whitelisted tables), `local_id` (the workstation's row id), `row_json` (full row snapshot), `updated_at`. Upserts are idempotent, so retries and a full re-pair backfill are safe. Manager routes read it with `json_extract`; per-tenant scoping comes from the session's `store_id`.
+- `shop_rows` - the mirror itself, keyed `PRIMARY KEY (shop_id, table_name, local_id)`: `table_name` (the twelve whitelisted tables, adding `expenses` and `repairs`), `local_id` (the workstation's row id), `row_json` (full row snapshot), `updated_at`. Upserts are idempotent, so retries and a full re-pair backfill are safe. Manager routes read it with `json_extract`; per-tenant scoping comes from the session's `store_id`.
 
 ---
 

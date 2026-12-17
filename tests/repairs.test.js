@@ -130,3 +130,18 @@ serverTest('/api/repairs upserts, lists, and patches without elevation', async (
   assert.equal(body.repairs.length, 1);
   assert.equal(body.counts.ready, 1);
 });
+
+dbTest('upsertRepair treats null optional fields as unset rather than literal "null"', (db) => {
+  const created = upsertRepair(db, MANAGER, {
+    ref: 'RO-261212-NULL',
+    customer_name: null,
+    customer_phone: null,
+    device: null,
+    imei: null,
+    issue_note: null,
+    assigned_to: null
+  });
+  assert.equal(created.customer_name, 'Walk-in Customer');
+  assert.equal(created.device, '');
+  assert.equal(created.issue_note, '');
+});

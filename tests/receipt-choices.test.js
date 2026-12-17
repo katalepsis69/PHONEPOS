@@ -54,4 +54,39 @@ serverTest('receipt template and item rows save through /api/settings and reach 
   const view = await roundtrip.json();
   assert.strictEqual(view.receipt_template, 'grid');
   assert.strictEqual(view.receipt_item_rows, 'two_line');
+
+  // Whitespace-padded and null values normalize cleanly instead of storing junk.
+  const norm = await fetch(`${baseUrl}/api/settings`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ receipt_paper_width: ' 58mm ', receipt_template: null, receipt_item_rows: ' one_line ' })
+  });
+  assert.strictEqual(norm.status, 200);
+  const afterNorm = getShopSettings(db);
+  assert.strictEqual(afterNorm.receipt_paper_width, '58mm');
+  assert.strictEqual(afterNorm.receipt_template, 'standard');
+  assert.strictEqual(afterNorm.receipt_item_rows, 'one_line');
+
+  // Preview accepts unsaved Store overrides without mutating DB.
+  const prev = await fetch(`${baseUrl}/api/receipt/preview`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ template: 'standard', paper_width: '80mm', gcash_name: 'Unsaved Shop Name', shop_footer_note: 'Unsaved Footer' })
+  });
+  assert.strictEqual(prev.status, 200);
+  const prevText = (await prev.json()).lines.map(l => l.text).join('\n');
+  assert.match(prevText, /Unsaved Shop Name/);
+  assert.match(prevText, /Unsaved Footer/);
+  assert.notStrictEqual(getShopSettings(db).gcash_name, 'Unsaved Shop Name');
+
+  // 76mm, A5, and A4 formats save and roundtrip cleanly.
+  for (const fmt of ['76mm', 'a5', 'a4']) {
+    const r = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receipt_paper_width: fmt, print_mode: 'auto' })
+    });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(getShopSettings(db).receipt_paper_width, fmt);
+  }
 });

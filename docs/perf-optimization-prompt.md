@@ -108,12 +108,16 @@ STOP CONDITIONS
 A test gate turns red and stays red on rerun; an optimization alters financial/money rounding,
 security checks, or sync durability; or a fix requires an external runtime dependency. Report and stop.
 
-TREE STATE (measured 2026-11-16; refresh to observed state on every run)
-- HEAD: `81a31fe` (1 commit past tag `v1.4` at `f8bd979`; version `1.4` across `package.json`,
-  `CURRENT_VERSION` in `src/updater.js`, and `MyAppVersion` in `installer/TechPartsPOS.iss`).
-- Gates: `npm run build:css` exits `0` (tailwindcss v4.3.3 + `scripts/compat-css.js`); `npm test`
-  (`node --test tests/*.test.js`) reports `772` tests across `59` test files (`771` pass, `0` fail,
-  `1` skipped env-gated `tests/sync-soak.test.js` without `SYNC_SOAK=1`, about `22 s`).
-- Scope state: includes uncommitted Low-End Optimization, Edge 92 Compatibility (`compat-css.js`),
-  Table Density/Chart/Ergonomics, and Must-Have Bundle (#1-#5 with `#tab-btn-repairs` kept `hidden`
-  and technician commissions excluded). Verify with `git status --short` before starting.
+TREE STATE (measured 2026-12-12; refresh to observed state on every run)
+- HEAD: `7c25b90` (tag `v1.6`, 2 commits past `v1.5` at `c61f054`; version `1.6` across
+  `package.json`, `CURRENT_VERSION` in `src/updater.js`, and `MyAppVersion` in
+  `installer/TechPartsPOS.iss`).
+- Gates: `npm run build:css` exits `0` (`tailwindcss v4.3.3` + `scripts/compat-css.js`, ~63 ms);
+  `npm test` (`node --test tests/*.test.js`) reports `828` tests across `61` test files
+  (`827` pass, `0` fail, `1` skipped env-gated `tests/sync-soak.test.js` without
+  `SYNC_SOAK=1`, about `23 s`).
+- Scope state: includes landed `v1.5` (profile lanes, cloud parity, hard/bulk delete,
+  receive-from-reorder, Z-read ESC/POS) and `v1.6` (uninstall/reset, template chooser,
+  importer fixes) plus uncommitted pre-uninstall Desktop backup, markup-setting removal,
+  first-run store profile picker, session-gated update prompt, and `publish.bat` /
+  `scripts/publish-local.js` staging updates. Verify with `git status --short` before starting.

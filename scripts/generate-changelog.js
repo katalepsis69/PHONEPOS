@@ -467,17 +467,12 @@ Import your phone parts catalog in seconds without having to manually match colu
   - Choose any Excel (.xlsx) or CSV file. The system automatically detects your column headers (Brand, Model, Part Type, Cost, Prices, Stock, Supplier, Location).
   - Preview the parts on screen to make sure everything looks right, then click **Import**.
 
-* **Automatic Price Calculation:**
-  - If you only have your purchase or cost price, you can leave the Retail and Wholesale price columns blank in your spreadsheet.
-  - The system will automatically calculate selling prices using your store markup percentages (for example: 50% retail and 20% wholesale).
-  - Calculated prices are clearly marked with an **auto** badge in the preview so you can double-check them before saving.
+* **Flexible Price & Column Mapping:**
+  - Works with anything from a **Simple 3-Column Sheet** (Device / Model, Retail Price, Stock Count) to a full catalog sheet with Cost, Wholesale Price, Barcode, Supplier, and Shelf / Bin.
+  - Blank Cost, Retail, or Wholesale price cells default to 0, and you can review or swap column assignments directly in the import preview before saving.
 
-* **Where to Adjust Markups:**
-  - You can change your default markup percentages anytime. Click the **Settings > Store** button directly inside the import preview, or open the **Settings** gear icon on the left menu and select the **Store** tab.
-
-* **1-Click Spreadsheet Template:**
-  - Click **Template** on the Inventory screen to download a ready-to-fill CSV file.
-  - Includes clear example rows showing both manual prices and auto-calculated prices.
+* **2 Ready-to-Fill Templates:**
+  - Click **Template** on the Inventory screen to choose between the **Simple 3-Column Sheet** and the **Full Store Template** matched to your store profile.
 
 ---
 
@@ -494,7 +489,7 @@ Need to change prices or update multiple parts at the same time?
 
 * **How it works:**
   - In **Inventory**, check the boxes next to the parts you want to change.
-  - Use the bulk toolbar at the bottom to adjust prices by a fixed amount or percentage, recalculate prices from cost, change storage bins, or archive old parts in one click.
+  - Use the bulk toolbar at the bottom to adjust prices by a fixed amount or percentage, change storage bins, delete empty items, or archive old parts in one click.
 
 ---
 

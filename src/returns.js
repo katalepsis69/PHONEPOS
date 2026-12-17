@@ -85,7 +85,8 @@ function persistWarrantyReturn(db, claim, {
 }, ctx = {}) {
   const { sale, item, qty, outOfWindow } = claim;
   const returnCode = generateReturnCode();
-  const notes = (technician_notes || '').trim().slice(0, 500);
+  const notes = String(technician_notes ?? '').trim().slice(0, 500);
+  const reasonClean = String(return_reason ?? '').trim().slice(0, 200) || 'other';
   const customerName = sale.customer_name || 'Walk-in Customer';
 
   return txn(db, () => {
@@ -173,7 +174,7 @@ function persistWarrantyReturn(db, claim, {
       item.item_name,
       qty,
       return_type,
-      return_reason,
+      reasonClean,
       replacementInvId,
       finalRefundAmount,
       notes,

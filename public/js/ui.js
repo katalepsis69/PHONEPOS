@@ -200,7 +200,7 @@ function initModalFocusGuard() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Tab' || !S.modalStack.length) return;
     const el = document.getElementById(S.modalStack[S.modalStack.length - 1].id);
-    if (!el) return;
+    if (!el || el.inert || el.hasAttribute?.('inert')) return;
     const focusables = [...el.querySelectorAll(
       'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     )].filter(x => x.offsetParent !== null);
@@ -251,7 +251,13 @@ export function openModal(id) {
 export function closeModal(id) {
   // Every dismissal settles cancellation. Confirm/Submit detach their resolver
   // first, so closing cannot turn an accepted answer into a cancellation.
-  const key = id === 'modal-confirm' ? 'confirmResolveFn' : id === 'modal-input' ? 'inputResolveFn' : null;
+  const key = id === 'modal-confirm'
+    ? 'confirmResolveFn'
+    : id === 'modal-input'
+      ? 'inputResolveFn'
+      : id === 'modal-setup-profile'
+        ? 'setupProfileResolveFn'
+        : null;
   const cancel = key ? S[key] : null;
   if (key) S[key] = null;
   if (cancel) cancel(id === 'modal-confirm' ? false : null);
@@ -296,16 +302,26 @@ export function closeTopModal() {
 export function syncAppInert() {
   const app = document.querySelector('.app');
   if (!app) return;
-  const gated = ['server-down-overlay', 'license-overlay', 'pin-setup-overlay', 'login-gate'].some(id => {
-    const el = document.getElementById(id);
-    return el && !el.classList.contains('hidden');
-  });
+  let topGateZ = 0;
+  for (const [gid, gz] of [['server-down-overlay', 120], ['license-overlay', 100], ['pin-setup-overlay', 95], ['login-gate', 85]]) {
+    const gel = document.getElementById(gid);
+    if (gel && !gel.classList.contains('hidden')) topGateZ = Math.max(topGateZ, gz);
+  }
+  const gated = topGateZ > 0;
   const modalOpen = !!document.querySelector('.modal-backdrop:not(.hidden)');
   const appLocked = !!(gated || modalOpen);
   app.inert = appLocked;
   // Sync attribute directly so [inert] CSS locks clicks/selection on Edge < 102.
   app.toggleAttribute?.('inert', appLocked);
-  const topId = S.modalStack.length ? S.modalStack[S.modalStack.length - 1].id : null;
+  const modalZ = {
+    'modal-receipt': 60, 'modal-search': 70, 'modal-update': 80,
+    'modal-bulk-edit': 92, 'modal-uninstall-reset': 92, 'modal-import-preview': 92,
+    'modal-import-template': 93, 'modal-confirm': 94, 'modal-input': 94,
+    'modal-setup-profile': 96, 'modal-pin': 110, 'modal-scan-refusals': 110, 'modal-feedback': 110
+  };
+  const rawTopId = S.modalStack.length ? S.modalStack[S.modalStack.length - 1].id : null;
+  const topModalZ = rawTopId ? (modalZ[rawTopId] ?? 50) : 0;
+  const topId = (gated && topGateZ >= topModalZ) ? null : rawTopId;
   document.querySelectorAll('.modal-backdrop').forEach(el => {
     el.inert = modalOpen && el.id !== topId;
     el.toggleAttribute?.('inert', el.inert);
@@ -327,6 +343,13 @@ export function showGate(id) {
   const target = [...gate.querySelectorAll('input:not([type="hidden"]), button')]
     .find(el => !el.classList.contains('hidden') && !el.closest('.hidden'));
   target?.focus();
+}
+
+export function hasBlockingGate() {
+  return ['server-down-overlay', 'license-overlay', 'pin-setup-overlay', 'login-gate'].some(id => {
+    const el = document.getElementById(id);
+    return el && !el.classList.contains('hidden');
+  });
 }
 
 // confirmModal(): the in-app replacement for native confirm() — same design
@@ -601,4 +624,25 @@ export function applyTheme(theme) {
 
 export function toggleTheme() {
   applyTheme(S.currentTheme === 'dark' ? 'light' : 'dark');
+}
+
+export async function copyTextSafe(text) {
+  const value = String(text ?? '');
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(value); return true; } catch (_) {}
+  }
+  const ta = document.createElement('textarea');
+  ta.value = value;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  const host = document.querySelector('.modal-backdrop:not(.hidden)') || document.body;
+  host.appendChild(ta);
+  ta.select();
+  if (ta.setSelectionRange) ta.setSelectionRange(0, value.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) {}
+  ta.remove();
+  return ok;
 }

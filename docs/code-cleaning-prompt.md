@@ -15,8 +15,8 @@ BASELINE RITUAL (first, no exceptions)
    differ from observed), refresh the block to today's observed state and say so in
    one line. Re-measure, do not copy a number you did not see.
 2. Run the gates and record exact results BEFORE the first change:
-   - npm test (node --test tests/*.test.js): all pass, exit 0 (670/670 on 2026-11-14,
-     about 30 s; today's count becomes the run baseline).
+   - npm test (node --test tests/*.test.js): all pass, exit 0 (828 tests, 827 pass + 1
+     env-gated skip, 0 fail on 2026-12-12, about 23 s; today's count becomes the run baseline).
    - npm run build:css: exit 0.
    A hung run is a rerun, not a regression; rerun once before concluding anything.
 3. git status is the interference detector: files edited mid-session have been found
@@ -80,8 +80,8 @@ TRAPS (look dead, are deliberately kept; ask before touching ANY of these)
 STRAY FILES (report, ask before deleting)
 pos-server.log at the repo root, publish/ contents, dist/installer/ build artifacts, live
 runtime state inside dist/ (data/, backups/, browser-profile/, pos-server.log),
-tests/ t_*.db litter (must be zero; verify). Note: publish.bat and
-publish-release.bat are active, tested release entry points; do not delete. (cloud-deploy.zip
+tests/ t_*.db litter (must be zero; verify). Note: publish.bat (calling scripts/publish-local.js)
+and publish-release.bat are active, tested release entry points; do not delete. (cloud-deploy.zip
 no longer exists at the root; report only if re-introduced.)
 NEVER delete: data/ (the shop database), backups/ (shop snapshots), the
 backups/code-pre-* trees (the diff history), dist/vendor-private-key.pem (vendor
@@ -102,12 +102,15 @@ STOP CONDITIONS
 A gate goes red after a deletion and stays red on rerun (restore the item, report);
 the user declines an item; the tree shows concurrent interference. Report and stop.
 
-TREE STATE (measured 2026-11-16; refresh to observed state on every run)
-- HEAD: 81a31fe (1 commit past tag v1.4 = f8bd979; tags v1.0..v1.4). Full source is tracked
-  in git; the release pipeline commits mid-session, so never --amend.
-- Gates: npm run build:css exit 0 (tailwindcss v4.3.3 + scripts/compat-css.js); npm test
-  772 tests, 771 pass, 1 skipped (the env-gated sync soak, skips by design without
-  SYNC_SOAK=1), 0 fail, exit 0 across 59 test files, about 22 s.
-- Working tree: carries uncommitted Low-End Optimization, Edge 92 Compatibility
-  (scripts/compat-css.js), Table Density/Chart/Ergonomics, 5-Feature Must-Have Bundle,
-  and Perf pass prompt updates. Verify against `git status --short`.
+TREE STATE (measured 2026-12-12; refresh to observed state on every run)
+- HEAD: 7c25b90 (tag v1.6, 2 commits past v1.5 = c61f054; tags v1.0..v1.6). Full source
+  is tracked in git; the release pipeline commits mid-session, so never --amend.
+- Gates: npm run build:css exit 0 (tailwindcss v4.3.3 + scripts/compat-css.js, ~63 ms);
+  npm test 828 tests, 827 pass, 1 skipped (the env-gated sync soak, skips by design
+  without SYNC_SOAK=1), 0 fail, exit 0 across 61 test files, about 32 s.
+- Working tree: carries uncommitted pre-uninstall Desktop safety backup + Inno Setup/ACL
+  cleanup, removal of default_*_markup_pct settings and auto-pricing, first-run store
+  profile picker, importer/inventory refinements, session-gated post-login update prompt,
+  and fast local staging updates (publish.bat, scripts/publish-local.js). Verify against
+  `git status --short`. Version is 1.6 across package.json, CURRENT_VERSION, and
+  MyAppVersion.

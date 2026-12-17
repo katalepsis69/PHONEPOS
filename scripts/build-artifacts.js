@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
 const ROOT_DIR = path.join(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -77,14 +77,43 @@ function promoteStagedArtifacts() {
   }
 }
 
-try {
-  assertSupportedNode();
-  assertTargetsUnlocked();
-  const env = { ...process.env, BUILD_OUTPUT_DIR: stageDir };
-  execFileSync(process.execPath, [path.join(__dirname, 'build-exe.js')], { cwd: ROOT_DIR, env, stdio: 'inherit' });
-  execFileSync(process.execPath, [path.join(__dirname, 'build-license-exe.js')], { cwd: ROOT_DIR, env, stdio: 'inherit' });
-  execFileSync(process.execPath, [path.join(__dirname, 'verify-exe.js')], { cwd: ROOT_DIR, env, stdio: 'inherit' });
-  promoteStagedArtifacts();
-} finally {
-  fs.rmSync(stageDir, { recursive: true, force: true });
+function runBuildStep(scriptName, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(__dirname, scriptName)], {
+      cwd: ROOT_DIR,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.once('error', reject);
+    child.once('exit', code => {
+      if (out) process.stdout.write(out);
+      if (err) process.stderr.write(err);
+      if (code === 0) resolve();
+      else reject(new Error(`${scriptName} exited with code ${code}`));
+    });
+  });
 }
+
+(async () => {
+  try {
+    assertSupportedNode();
+    assertTargetsUnlocked();
+    const env = { ...process.env, BUILD_OUTPUT_DIR: stageDir };
+    await Promise.all([
+      runBuildStep('build-exe.js', env),
+      runBuildStep('build-license-exe.js', env)
+    ]);
+    execFileSync(process.execPath, [path.join(__dirname, 'verify-exe.js')], { cwd: ROOT_DIR, env, stdio: 'inherit' });
+    promoteStagedArtifacts();
+  } catch (error) {
+    console.error(error?.message || error);
+    process.exitCode = 1;
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
+})();

@@ -201,13 +201,163 @@ test('parseXlsx handles namespace prefixes and strips phonetic rPh text', async 
   assert.equal(parsed[0][2], 'Stock Count');
 });
 
-test('openImportPreview skips leading title rows and provides manual column mapping fallback', () => {
+test('matchHeaders supports arbitrary fuzzy headers and saved custom mappings', async () => {
+  const importer = await import('../public/js/importer.js');
+  const map = importer.matchHeaders([
+    'Product Description (2026)',
+    'Puhunan (PHP)',
+    'Presyo',
+    'Technician / Wholesale Rate',
+    'Stocks Left',
+    'Min Qty Alert',
+    'Shelf / Rack #',
+    'Supplier Co.',
+    'Manufacturer',
+    'Category Group',
+    'Item Code',
+    'UOM'
+  ]);
+  assert.equal(map.model_name, 0);
+  assert.equal(map.cost_price, 1);
+  assert.equal(map.price_retail, 2);
+  assert.equal(map.price_technician, 3);
+  assert.equal(map.stock_quantity, 4);
+  assert.equal(map.min_stock_alert, 5);
+  assert.equal(map.location, 6);
+  assert.equal(map.supplier, 7);
+  assert.equal(map.brand, 8);
+  assert.equal(map.part_type, 9);
+  assert.equal(map.sku_barcode, 10);
+  assert.equal(map.uom, 11);
+
+  const custom = importer.matchHeaders(['Foo Column', 'Bilang', 'Tag'], { foocolumn: 'model_name', tag: 'brand' });
+  assert.equal(custom.model_name, 0);
+  assert.equal(custom.stock_quantity, 1);
+  assert.equal(custom.brand, 2);
+});
+
+test('smartDetectSheet auto-adapts 1-column price sheets, headerless rows, and unknown headers', async () => {
+  const { smartDetectSheet } = await import('../public/js/importer.js');
+
+  // 1-column raw supplier list with inline prices -> auto split into 3 columns
+  const singleCol = smartDetectSheet([
+    ['bat 12 mini bat foxcon 380 '],
+    ['c-f iph 11 charging flex180'],
+    ['iph 11 gx 530+10'],
+    ['zz']
+  ]);
+  assert.equal(singleCol.singleColNormalized, true);
+  assert.equal(singleCol.auto.model_name, 0);
+  assert.equal(singleCol.auto.price_retail, 1);
+  assert.equal(singleCol.auto.stock_quantity, 2);
+  assert.deepEqual(singleCol.rows.slice(1), [
+    ['bat 12 mini bat foxcon', '380', '0'],
+    ['c-f iph 11 charging flex', '180', '0'],
+    ['iph 11 gx', '540', '0']
+  ]);
+
+  // Headerless multi-column sheet -> keeps row 0 as data and infers columns from content
+  const headerless = smartDetectSheet([
+    ['Samsung A12 LCD', '650', '12'],
+    ['iPhone 13 Battery', '750', '4']
+  ]);
+  assert.equal(headerless.hasHeader, false);
+  assert.equal(headerless.auto.model_name, 0);
+  assert.equal(headerless.auto.price_retail, 1);
+  assert.equal(headerless.auto.stock_quantity, 2);
+
+  // Arbitrary unknown headers -> inferred from column data
+  const weirdHeaders = smartDetectSheet([
+    ['Col X', 'Col Y', 'Col Z'],
+    ['Xiaomi Redmi 12 Screen', '980', '6'],
+    ['Realme C55 LCD', '1150', '2']
+  ]);
+  assert.equal(weirdHeaders.hasHeader, true);
+  assert.equal(weirdHeaders.auto.model_name, 0);
+  assert.equal(weirdHeaders.auto.price_retail, 1);
+  assert.equal(weirdHeaders.auto.stock_quantity, 2);
+});
+
+test('openImportPreview hides column mapper by default and renders per-column dropdowns on toggle', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const invSrc = fs.readFileSync(path.join(__dirname, '../public/js/views/inventory.js'), 'utf8');
-  assert.match(invSrc, /Skip leading title\/banner rows/);
-  assert.match(invSrc, /id="import-map-model"/);
-  assert.match(invSrc, /id="import-map-retail"/);
-  assert.match(invSrc, /id="import-map-stock"/);
+  assert.match(invSrc, /smartDetectSheet\(rawRows, savedMap\)/);
+  assert.match(invSrc, /id="import-toggle-mapper"/);
+  assert.match(invSrc, /id="import-col-map-\$\{i\}"/);
   assert.match(invSrc, /id="import-map-no-header"/);
+  assert.match(invSrc, /saveHeaderMap/);
+});
+
+test('parseXlsx decodes compressed .xlsx entries when DecompressionStream deflate-raw is unsupported (Edge 92)', async () => {
+  const zlib = require('node:zlib');
+  const buildZip = (files) => {
+    const locals = [];
+    const centrals = [];
+    let offset = 0;
+    for (const [name, content] of files) {
+      const nameBuf = Buffer.from(name, 'utf8');
+      const raw = Buffer.from(content, 'utf8');
+      const comp = zlib.deflateRawSync(raw);
+      const local = Buffer.alloc(30 + nameBuf.length);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(8, 8);
+      local.writeUInt32LE(comp.length, 18);
+      local.writeUInt32LE(raw.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(local, 30);
+      locals.push(local, comp);
+
+      const central = Buffer.alloc(46 + nameBuf.length);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt16LE(8, 10);
+      central.writeUInt32LE(comp.length, 20);
+      central.writeUInt32LE(raw.length, 24);
+      central.writeUInt16LE(nameBuf.length, 28);
+      central.writeUInt32LE(offset, 42);
+      nameBuf.copy(central, 46);
+      centrals.push(central);
+      offset += local.length + comp.length;
+    }
+    const cdBuf = Buffer.concat(centrals);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cdBuf, eocd]);
+  };
+
+  const xlsx = buildZip([
+    ['xl/sharedStrings.xml', '<sst><si><t>Device / Model</t></si><si><t>Retail Price</t></si><si><t>Stock Count</t></si><si><t>iPhone 13 LCD</t></si></sst>'],
+    ['xl/worksheets/sheet1.xml', '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row><row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2"><v>2500</v></c><c r="C2"><v>4</v></c></row></sheetData></worksheet>']
+  ]);
+
+  const { parseXlsx } = await import('../public/js/importer.js');
+  const origDS = globalThis.DecompressionStream;
+  globalThis.DecompressionStream = class { constructor() { throw new Error('deflate-raw unsupported'); } };
+  try {
+    const rows = await parseXlsx(xlsx);
+    assert.deepEqual(rows, [
+      ['Device / Model', 'Retail Price', 'Stock Count'],
+      ['iPhone 13 LCD', '2500', '4']
+    ]);
+
+    // Larger multi-row sheet guarantees dynamic Huffman (btype=2) + LZ77 back-references
+    const dynamicRowsXml = Array.from({ length: 40 }, (_, i) =>
+      `<row r="${i + 2}"><c r="A${i + 2}" t="inlineStr"><is><t>Samsung Galaxy A54 LCD Screen Assembly ${i + 1}</t></is></c><c r="B${i + 2}"><v>${1800 + i}</v></c><c r="C${i + 2}"><v>5</v></c></row>`
+    ).join('');
+    const bigXlsx = buildZip([
+      ['xl/sharedStrings.xml', '<sst><si><t>Part Name</t></si><si><t>SRP</t></si><si><t>Qty</t></si></sst>'],
+      ['xl/worksheets/sheet1.xml', `<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>${dynamicRowsXml}</sheetData></worksheet>`]
+    ]);
+    const bigRows = await parseXlsx(bigXlsx);
+    assert.equal(bigRows.length, 41);
+    assert.deepEqual(bigRows[40], ['Samsung Galaxy A54 LCD Screen Assembly 40', '1839', '5']);
+  } finally {
+    globalThis.DecompressionStream = origDS;
+  }
 });

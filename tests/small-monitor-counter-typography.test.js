@@ -60,3 +60,9 @@ test('anti-slop copy hygiene: zero em dashes in smaller monitor styles and marku
   assert.doesNotMatch(smallMonitorBlock, /—/, 'smaller monitor styles must have no em dashes');
   assert.doesNotMatch(indexHtml, /text-\[10\.5px\]/, 'no hardcoded 10.5px micro-text in index.html');
 });
+
+test('import toggle button keeps 44px hit target and narrow rail keeps 6px horizontal padding at <=700px height (#94)', () => {
+  assert.match(styles, /#import-toggle-mapper,[\s\S]*?min-height:\s*44px;/);
+  assert.doesNotMatch(styles, /#import-settings-btn\b/, 'stale #import-settings-btn selector removed');
+  assert.match(styles, /@media \(max-width:\s*1366px\) and \(max-height:\s*700px\) \{\s*\.rail \{\s*padding:\s*8px 6px 6px;\s*gap:\s*6px;/);
+});

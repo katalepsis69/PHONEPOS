@@ -359,3 +359,17 @@ dbTest('getCustomerDetails caps the ledger payload but keeps totals and every op
   assert.equal(details.total_credit_balance, 10, 'the open balance is still counted in full');
   assert.equal(details.total_purchases, (CAP + 7) * 10, 'totals cover every sale, not just the window');
 });
+
+dbTest('settleCustomerCredit and setCustomerCreditLimit coerce non-string notes safely', (db) => {
+  createSale(db, {
+    customer_name: 'Note Coerce', payment_method: 'credit',
+    items: [{ item_type: 'labor', item_name: 'Repair', unit_price: 500, quantity: 1 }], amount_paid: 0
+  });
+  const limitRes = setCustomerCreditLimit(db, 'Note Coerce', 1000, 999);
+  assert.equal(limitRes.credit_limit, 1000);
+  const details = settleCustomerCredit(db, {
+    customer_name: 'Note Coerce', amount_paid: 200, payment_method: 'cash', notes: 42
+  });
+  assert.equal(details.total_credit_balance, 300);
+  assert.equal(details.payments[0].notes, '42');
+});

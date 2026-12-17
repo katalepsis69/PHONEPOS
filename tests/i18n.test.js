@@ -95,3 +95,16 @@ test('i18n: PROFILE_VOCAB only overrides keys the main en table defines', () => 
   }
   assert.deepStrictEqual(orphans, [], `profile vocab keys with no base key: ${orphans.join(', ')}`);
 });
+
+test('i18n: every data-i18n attribute in index.html resolves in en and tl dictionaries', () => {
+  const vm = require('node:vm');
+  const context = { localStorage: { getItem: () => 'en', setItem: () => {} }, document: { documentElement: {} } };
+  const loaded = vm.runInNewContext(`${i18nSource.replace(/^export /gm, '')}\n; ({ I18N, PROFILE_VOCAB })`, context);
+  const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
+  const missing = [];
+  for (const m of html.matchAll(/data-i18n(?:-\w+)?="([^"]+)"/g)) {
+    const key = m[1];
+    if (!(key in loaded.I18N.en) || !(key in loaded.I18N.tl)) missing.push(key);
+  }
+  assert.deepStrictEqual(missing, [], `index.html data-i18n keys missing in I18N: ${missing.join(', ')}`);
+});

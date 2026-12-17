@@ -21,28 +21,15 @@ function getShopSettings(db) {
 }
 
 const EDITABLE_SETTINGS = new Set([
-  'gcash_name', 'gcash_number', 'gcash_qr_url', 'receipt_paper_width', 'printer_name',
+  'gcash_name', 'gcash_number', 'gcash_qr_url', 'receipt_paper_width', 'print_mode', 'printer_name',
   // Template + item rows are validated by the route (server.js) before this
   // whitelist runs; missing them made updateShopSettings throw on every save
   // the Printing pane sent, so no choice (and nothing else in the form) stuck.
   'receipt_template', 'receipt_item_rows',
   'warranty_days', 'warranty_policy_text', 'shop_footer_note',
   'owner_name', 'shop_address', 'settle_elevation_threshold', 'shift_variance_threshold',
-  'default_retail_markup_pct', 'default_wholesale_markup_pct',
   'business_type', 'enable_service_bench', 'enable_fractional_qty', 'enable_serial_tracking'
 ]);
-
-function getDefaultRetailMarkup(db) {
-  const raw = db.prepare("SELECT value FROM shop_settings WHERE key = 'default_retail_markup_pct'").get()?.value;
-  const n = raw == null || String(raw).trim() === '' ? NaN : Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : 50;
-}
-
-function getDefaultWholesaleMarkup(db) {
-  const raw = db.prepare("SELECT value FROM shop_settings WHERE key = 'default_wholesale_markup_pct'").get()?.value;
-  const n = raw == null || String(raw).trim() === '' ? NaN : Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : 20;
-}
 
 // Collections above this amount need a manager; below it a cashier may take
 // the payment. Read with a guard so a hand-edited row cannot disable the gate.
@@ -135,8 +122,6 @@ function updateSyncSetting(db, key, value) {
 }
 
 module.exports = {
-  getDefaultRetailMarkup,
-  getDefaultWholesaleMarkup,
   getSettleElevationThreshold,
   getShiftVarianceThreshold,
   getShopSettings,

@@ -17,8 +17,34 @@ const VENDOR_PUBLIC_KEY_B64 = 'MCowBQYDK2VwAyEA/T/4JtvgWuWDcJJXHtXylSQSwiEtEbOlL
 // Drop it once no seat minted before the rotation is left in the field.
 const VENDOR_PUBLIC_KEY_PREVIOUS_B64 = 'MCowBQYDK2VwAyEABLKie0DXZHrIofXh5EU5L+DLbe96wu51O9vcO7pP1Bg=';
 
+const PUBLIC_KEY_CACHE = new Map();
 function publicKey(b64 = VENDOR_PUBLIC_KEY_B64) {
-  return crypto.createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' });
+  let k = PUBLIC_KEY_CACHE.get(b64);
+  if (!k) {
+    k = crypto.createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' });
+    PUBLIC_KEY_CACHE.set(b64, k);
+  }
+  return k;
+}
+
+const LICENSE_STMT_CACHE = new WeakMap();
+function prep(db, sql) {
+  let m = LICENSE_STMT_CACHE.get(db);
+  if (!m) { m = new Map(); LICENSE_STMT_CACHE.set(db, m); }
+  let stmt = m.get(sql);
+  if (!stmt) { stmt = db.prepare(sql); m.set(sql, stmt); }
+  return stmt;
+}
+
+const DB_BIRTH_CACHE = new WeakMap();
+function getDbBirthtimeMs(db) {
+  const dbFile = db?.shopDbPath || null;
+  if (!dbFile) return null;
+  if (DB_BIRTH_CACHE.has(db)) return DB_BIRTH_CACHE.get(db);
+  let birth = null;
+  try { birth = fs.statSync(dbFile).birthtimeMs; } catch (_) {}
+  if (Number.isFinite(birth)) DB_BIRTH_CACHE.set(db, birth);
+  return birth;
 }
 
 function vendorVerifyKeyB64s() {
@@ -115,7 +141,7 @@ function getActiveMachineId(db = null) {
 
     const licRow = db.prepare("SELECT value FROM shop_settings WHERE key = 'license_key'").get();
     if (licRow && licRow.value) {
-      const match = matchVendorKey(licRow.value, licenseNow(db));
+      const match = matchVendorKey(licRow.value, licenseNow(db), db);
       if (match && match.result && match.result.valid && match.machineId) {
         db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('workstation_machine_id', ?)").run(match.machineId);
         persistMachineGuid(db);
@@ -208,8 +234,8 @@ function verifyLicenseKey(licenseKey, currentMachineId, verifyKey = publicKey(),
 // is returned even when it is expired or machine-mismatched: only a signature
 // that matches NO vendor key is "Invalid signature". Returns the winning pair so
 // the caller can remember it.
-function matchVendorKey(licenseKey, nowMs = Date.now()) {
-  const machineIds = getMachineIds();
+function matchVendorKey(licenseKey, nowMs = Date.now(), db = null) {
+  const machineIds = getMachineIds(db);
   let signedButRejected = null;
   for (const b64 of vendorVerifyKeyB64s()) {
     let key;
@@ -245,8 +271,12 @@ function computeTrialSeal(machineId, firstRunStr, compromisedStr, secret = TRIAL
 // Reads and advances the trial clock. Called on every API request: two/three
 // tiny SELECTs plus at most one throttled write per hour. Memoize nothing.
 function getTrialState(db) {
-  const get = key => db.prepare('SELECT value FROM shop_settings WHERE key = ?').get(key)?.value;
-  const set = (key, value) => db.prepare('INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)').run(key, value);
+  const kv = {};
+  for (const row of prep(db, "SELECT key, value FROM shop_settings WHERE key IN ('first_run_ts','last_seen_ts','trial_compromised','trial_seal','trial_seal_secret','trial_max_seen_ts')").all()) {
+    kv[row.key] = row.value;
+  }
+  const get = key => kv[key];
+  const set = (key, value) => prep(db, 'INSERT OR REPLACE INTO shop_settings (key, value) VALUES (?, ?)').run(key, value);
   const now = Date.now();
   let firstRunStr = get('first_run_ts') || new Date(now).toISOString();
   let firstRun = Date.parse(firstRunStr) || now;
@@ -271,10 +301,10 @@ function getTrialState(db) {
     // audit log plus a moved database file is beyond the casual bypass this
     // closes.
     const evidence = [];
-    const dbFile = db.shopDbPath || null;
-    if (dbFile) { try { evidence.push(fs.statSync(dbFile).birthtimeMs); } catch (_) {} }
+    const birth = getDbBirthtimeMs(db);
+    if (Number.isFinite(birth)) evidence.push(birth);
     try {
-      const row = db.prepare('SELECT MIN(created_at) AS m FROM audit_log').get();
+      const row = prep(db, 'SELECT MIN(created_at) AS m FROM audit_log').get();
       const t = row && Date.parse(row.m);
       if (Number.isFinite(t)) evidence.push(t);
     } catch (_) {}
@@ -311,9 +341,7 @@ function getTrialState(db) {
     // the audit log) so an honest restore (recent file, old first_run) or a
     // fresh trial DB holding old audit rows is not flagged. Residual: copying
     // or moving the db file resets the birth time (accepted, offline).
-    const dbFile = db.shopDbPath || null;
-    let birth = null;
-    if (dbFile) { try { birth = fs.statSync(dbFile).birthtimeMs; } catch (_) {} }
+    const birth = getDbBirthtimeMs(db);
     if (Number.isFinite(birth) && firstRun > birth + 60 * 1000) {
       compromised = true;
       set('trial_compromised', '1');
@@ -345,7 +373,7 @@ function getTrialState(db) {
   const trialEnd = firstRun + TRIAL_MS;
   const active = !compromised && maxSeen <= trialEnd;
   const days_left = compromised ? 0 : Math.max(0, Math.ceil((trialEnd - maxSeen) / (24 * 60 * 60 * 1000)));
-  return { active, days_left };
+  return { active, days_left, machineId };
 }
 
 // Test seam: node --test loads tests and the server in one process, so a test
@@ -399,9 +427,9 @@ function licenseNow(db) {
 // Every accepted binding (stable ID first, then the legacy hostname-bound ID)
 // against one key: a key minted before the hostname was dropped from the hash
 // must still verify on the machine that holds the same hostname.
-function verifyWithKey(licenseKey, key, nowMs) {
+function verifyWithKey(licenseKey, key, nowMs, db = null) {
   let signedButRejected = null;
-  for (const machineId of getMachineIds()) {
+  for (const machineId of getMachineIds(db)) {
     const result = verifyLicenseKey(licenseKey, machineId, key, nowMs);
     if (!result.error) return result;
     if (result.error !== 'Invalid signature' && !signedButRejected) signedButRejected = result;
@@ -415,59 +443,66 @@ function verifyWithKey(licenseKey, key, nowMs) {
 let matchedLicenseKey = null; // { licenseKey, keyB64, machineId }
 function verifyStoredKey(db, licenseKey) {
   const nowMs = licenseNow(db);
-  if (verifyKeyOverride) return verifyWithKey(licenseKey, verifyKeyOverride, nowMs);
+  if (verifyKeyOverride) return verifyWithKey(licenseKey, verifyKeyOverride, nowMs, db);
   const cached = matchedLicenseKey;
-  if (cached && cached.licenseKey === licenseKey) {
+  if (cached && cached.licenseKey === licenseKey && getMachineIds(db).includes(cached.machineId)) {
     try {
       const result = verifyLicenseKey(licenseKey, cached.machineId, publicKey(cached.keyB64), nowMs);
       if (!result.error) return result;
     } catch (_) {}
     matchedLicenseKey = null;
   }
-  const match = matchVendorKey(licenseKey, nowMs);
+  const match = matchVendorKey(licenseKey, nowMs, db);
   if (!match.result.error) {
     matchedLicenseKey = { licenseKey, keyB64: match.keyB64, machineId: match.machineId };
   }
   return match.result;
 }
 
-function getLicenseStatus(db, verifyKey = null) {
-  const trial = getTrialState(db);
-  let row = db.prepare("SELECT value FROM shop_settings WHERE key = 'license_key'").get();
-  let licenseKey = row?.value || '';
+function verifyAndPersistLicense(db, rawKey, verifyKey = null) {
+  const cleanedKey = extractLicenseKey(rawKey);
+  if (!cleanedKey) return { valid: false, error: 'Invalid license key' };
+  const key = verifyKey || verifyKeyOverride || null;
+  const result = key
+    ? verifyWithKey(cleanedKey, key, licenseNow(db), db)
+    : matchVendorKey(cleanedKey, licenseNow(db), db).result;
+  if (result && result.valid) {
+    db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('license_key', ?)").run(cleanedKey);
+    if (result.machine_id) {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('workstation_machine_id', ?)").run(result.machine_id);
+      persistMachineGuid(db);
+    }
+    matchedLicenseKey = null; // the stored key changed; re-match on the next status read
+  }
+  return { ...result, cleanedKey };
+}
 
-  if (!licenseKey && db && db.shopDbPath) {
+function getLicenseStatus(db, verifyKey = null, opts = {}) {
+  const trial = getTrialState(db);
+  let row = prep(db, "SELECT value FROM shop_settings WHERE key = 'license_key'").get();
+  let licenseKey = row?.value || '';
+  let activeId = trial.machineId;
+
+  if (!licenseKey && opts.checkDropIn !== false && db && db.shopDbPath) {
     const dir = path.dirname(db.shopDbPath);
     for (const fname of ['license.txt', 'license.key']) {
       const fpath = path.join(dir, fname);
       try {
         if (fs.existsSync(fpath)) {
-          const rawFile = fs.readFileSync(fpath, 'utf8');
-          const extracted = extractLicenseKey(rawFile);
-          if (extracted) {
-            const key = verifyKey || verifyKeyOverride || null;
-            const check = key
-              ? verifyWithKey(extracted, key, licenseNow(db))
-              : matchVendorKey(extracted, licenseNow(db)).result;
-            if (check && check.valid) {
-              db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('license_key', ?)").run(extracted);
-              if (check.machine_id) {
-                db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('workstation_machine_id', ?)").run(check.machine_id);
-              }
-              matchedLicenseKey = null;
-              licenseKey = extracted;
-              break;
-            }
+          const check = verifyAndPersistLicense(db, fs.readFileSync(fpath, 'utf8'), verifyKey);
+          if (check.valid) {
+            if (check.machine_id) activeId = check.machine_id;
+            licenseKey = check.cleanedKey;
+            break;
           }
         }
       } catch (_) {}
     }
   }
 
-  const activeId = getActiveMachineId(db);
   const result = licenseKey
     ? (verifyKey
-        ? verifyWithKey(licenseKey, verifyKey, licenseNow(db))
+        ? verifyWithKey(licenseKey, verifyKey, licenseNow(db), db)
         : verifyStoredKey(db, licenseKey))
     : { valid: false };
 
@@ -506,21 +541,10 @@ function getLicenseStatus(db, verifyKey = null) {
 }
 
 function activateLicense(db, licenseKey, verifyKey = null) {
-  const cleanedKey = extractLicenseKey(licenseKey);
-  const key = verifyKey || verifyKeyOverride || null;
-  const result = key
-    ? verifyWithKey(cleanedKey, key, licenseNow(db))
-    : matchVendorKey(cleanedKey, licenseNow(db)).result;
-
+  const result = verifyAndPersistLicense(db, licenseKey, verifyKey);
   if (!result.valid) {
     throw new Error(result.error || 'Invalid license key');
   }
-
-  db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('license_key', ?)").run(cleanedKey);
-  if (result.machine_id) {
-    db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('workstation_machine_id', ?)").run(result.machine_id);
-  }
-  matchedLicenseKey = null; // the stored key changed; re-match on the next status read
   return getLicenseStatus(db, verifyKey);
 }
 

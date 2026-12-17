@@ -1,5 +1,5 @@
 import { S } from './state.js';
-import { closeModal, confirmModal, describeLoadFailure, escHtml, fmtMoney, formatDateTime, inputModal, openModal, showGate, showToast, showSkeleton, syncAppInert } from './ui.js';
+import { closeModal, confirmModal, copyTextSafe, describeLoadFailure, escHtml, fmtMoney, formatDateTime, inputModal, openModal, showGate, showToast, showSkeleton, syncAppInert } from './ui.js';
 import { clearInventorySelection, loadInventoryTable, refreshInventoryBadge, renderInvBrandFilter, renderInventoryMetrics, renderInventoryTable, renderPartTypeOptions, setAddItemTemplate } from './views/inventory.js';
 import { syncAppearanceModal } from './theme.js';
 import { loadPosCatalog, populateDeviceDatalist, renderBrandChips, renderCategoryOptions, renderPartsTable } from './views/pos.js';
@@ -53,6 +53,12 @@ export function clearSession() {
   S.costPricesRevealed = false;
   clearTimeout(window._pinLockTimer);
   try { sessionStorage.removeItem('pos_session'); sessionStorage.removeItem('pos_elevation'); } catch (_) {}
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith('tp_update_prompted_')) sessionStorage.removeItem(k);
+    }
+  } catch (_) {}
 }
 
 // -------------------------------------------------------------
@@ -605,13 +611,12 @@ export function updateShopBrandUi() {
     'settings-warranty-days': S.shopSettings.warranty_days,
     'settings-warranty-policy': S.shopSettings.warranty_policy_text,
     'settings-paper-width': S.shopSettings.receipt_paper_width || '80mm',
+    'settings-print-mode': S.shopSettings.print_mode || 'auto',
     'settings-template': S.shopSettings.receipt_template || 'standard',
     'settings-item-rows': S.shopSettings.receipt_item_rows || 'auto',
     'settings-sync-url': S.shopSettings.sync_url || DEFAULT_CLOUD_URL,
     'settings-settle-threshold': S.shopSettings.settle_elevation_threshold,
     'settings-shift-variance': S.shopSettings.shift_variance_threshold,
-    'settings-default-retail-markup': S.shopSettings.default_retail_markup_pct ?? '50',
-    'settings-default-wholesale-markup': S.shopSettings.default_wholesale_markup_pct ?? '20',
     'settings-business-type': S.shopSettings.business_type || 'hybrid',
     'topbar-profile-switcher': S.shopSettings.business_type || 'hybrid'
   };
@@ -628,30 +633,6 @@ export function updateShopBrandUi() {
 
   syncQrStatusUi(S.shopSettings.gcash_qr_url);
   updateStorePresetSummary(S.shopSettings.business_type || 'hybrid');
-  updateStoreMarkupPreview();
-  syncCloudUi();
-}
-
-function markupPct(id, fallback) {
-  const raw = document.getElementById(id)?.value;
-  if (raw == null || String(raw).trim() === '') return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-
-export function updateStoreMarkupPreview() {
-  const el = document.getElementById('settings-markup-preview');
-  if (!el) return;
-  const safeR = markupPct('settings-default-retail-markup', Number(S.shopSettings.default_retail_markup_pct ?? 50) || 50);
-  const safeW = markupPct('settings-default-wholesale-markup', Number(S.shopSettings.default_wholesale_markup_pct ?? 20) || 20);
-  const retailEx = 1000 * (1 + safeR / 100);
-  const wholeEx = 1000 * (1 + safeW / 100);
-  el.textContent = t('settings.markup_example', 'Example %s capital -> %s retail (+%s%) / %s wholesale (+%s%)')
-    .replace('%s', fmtMoney(1000))
-    .replace('%s', fmtMoney(retailEx))
-    .replace('%s', safeR)
-    .replace('%s', fmtMoney(wholeEx))
-    .replace('%s', safeW);
 }
 
 function updateStorePresetSummary(preset) {
@@ -1029,6 +1010,15 @@ export function switchSettingsTab(tab) {
   if (tab === 'data') { renderLicenseCard(); loadDataDiagnostics(); }
   if (tab === 'staff') renderStaffPanel();
   if (tab === 'cloud') syncCloudUi();
+  if (tab === 'printing') {
+    if (typeof isPrintingPaneVisible !== 'function' || isPrintingPaneVisible()) {
+      loadPrinters({ silent: loadPrinters._state === 'ready' });
+      loadReceiptPreview();
+      if (typeof startPrinterMonitor === 'function') startPrinterMonitor();
+    }
+  } else if (typeof stopPrinterMonitor === 'function') {
+    stopPrinterMonitor();
+  }
 }
 
 export async function loadDataDiagnostics() {
@@ -1071,80 +1061,234 @@ export async function renderLicenseCard() {
 // leave the operator unable to tell "no printers on this machine" from "the
 // lookup broke", so all three states get their own copy, and a failed lookup
 // carries the server's clipped reason rather than a generic one.
-export async function loadPrinters() {
+export async function loadPrinters(opts = {}) {
   const select = document.getElementById('settings-printer');
   const note = document.getElementById('settings-printer-note');
   if (!select || !note) return;
-  select.disabled = true;
-  select.innerHTML = '<option value="">Detecting printers...</option>';
+  if (opts?.silent && loadPrinters._inFlight) return;
+  const seq = (loadPrinters._seq = (loadPrinters._seq || 0) + 1);
+  loadPrinters._inFlight = true;
+  const silent = Boolean(opts?.silent && loadPrinters._state && loadPrinters._state !== 'loading');
+  const prevValue = select.value || '';
+  const wasDirty = select.dataset?.dirty === '1';
+  if (!silent) {
+    select.disabled = true;
+    if (select.dataset) {
+      select.dataset.loaded = '0';
+      select.dataset.dirty = '';
+      select.dataset.open = '';
+    }
+    loadPrinters._state = 'loading';
+    loadPrinters._rows = [];
+    loadPrinters._autoTarget = null;
+    loadPrinters._renderedSig = '';
+    loadPrinters._spoolerRunning = true;
+    loadPrinters._error = '';
+    updatePrinterAvailabilityUi();
+    select.innerHTML = '<option value="">Detecting printers...</option>';
+  }
   let printers = [];
+  let spoolerRunning = true;
   try {
     const res = await fetch('/api/printers');
+    if (seq !== loadPrinters._seq) return;
     // A 502 body is the one line that says WHY (dead spooler, clipped helper
     // stderr); "printer lookup failed (502)" would throw it away.
     let data = null;
     try { data = await res.json(); } catch (_) {}
+    if (seq !== loadPrinters._seq) return;
     if (!res.ok) throw new Error(data?.error || `Printer lookup failed (HTTP ${res.status}).`);
     printers = data?.printers || [];
+    spoolerRunning = data?.spoolerRunning !== false;
   } catch (err) {
+    if (seq !== loadPrinters._seq) return;
     // TypeError is what fetch throws for a network-level failure, same rule
     // as submitLoginPin: name the server being down instead of echoing
     // "Failed to fetch".
     note.textContent = err instanceof TypeError
       ? 'Could not reach the POS server, so the printer list is unavailable.'
       : err.message;
-    select.innerHTML = '<option value="">Printer list unavailable</option>';
+    if (!silent) select.innerHTML = '<option value="">Printer list unavailable</option>';
+    loadPrinters._state = 'error';
+    loadPrinters._error = note.textContent;
+    updatePrinterAvailabilityUi();
     return;
+  } finally {
+    if (seq === loadPrinters._seq) loadPrinters._inFlight = false;
   }
   if (!printers.length) {
     note.textContent = 'No printers found. Check the cable, then Refresh.';
     select.innerHTML = '<option value="">No printers found</option>';
+    loadPrinters._state = 'empty';
+    loadPrinters._rows = [];
+    loadPrinters._autoTarget = null;
+    loadPrinters._renderedSig = '';
+    loadPrinters._spoolerRunning = spoolerRunning;
+    S.detectedPrinters = [];
+    S.detectedPrinter = null;
+    updatePrinterAvailabilityUi();
     return;
   }
   note.textContent = '';
   const saved = S.shopSettings.printer_name || '';
-  // A saved name that matches no row leaves every option unmarked, and an
-  // unmarked select shows whatever WMI returned first, which the next unrelated
-  // settings save then persists silently: a real name differs from the stored
-  // value, so it passes the "only send it when it changed" guard. The stored
-  // value is unusable in two cases, and both get the fallback pick below: a
-  // shop that never configured a queue (saved is '') and one whose stored queue
-  // was uninstalled. Only the second earns the note at the bottom, because an
-  // empty saved name is not a queue that went missing.
   const usable = printers.some((p) => p.name === saved);
   const missing = saved && !usable;
-  // Win32_Printer.WorkOffline on a USB virtual port tracks device sleep, not
-  // printer health: this machine has been seen reporting every queue offline at
-  // once while its only working printer printed fine. The tag gates nothing, so
-  // it is shown only when it discriminates, and never as a claim that the one
-  // queue the shop can print on is broken. Offline queues still stay listed.
   const anyOnline = printers.some((p) => !p.offline);
-  // Without a usable saved queue the picker preselects the queue the server
-  // itself would target. That ordering is defaultPrinter() in src/printer.js
-  // (online default, then any online queue, then the offline default); the
-  // module is CommonJS and this file is browser ESM with no bundler, so the
-  // four lines are duplicated rather than shared, and tests/ui-fixes.test.js
-  // asserts them in the same sequence in both sources to catch a drift.
-  // The trailing printers[0] is picker-only: defaultPrinter answers null when
-  // every queue is offline and none is the default, and the print route errors,
-  // but a select has to show something.
-  const fallback = usable
-    ? ''
-    : (printers.find((p) => p.isDefault && !p.offline)
-      || printers.find((p) => !p.offline)
-      || printers.find((p) => p.isDefault)
-      || printers[0]).name;
-  // Queue names are user-chosen strings on this machine, so every insertion
-  // goes through escHtml, value attribute and label alike.
-  select.innerHTML = printers.map((p) => {
-    const tags = [p.port, p.isDefault && 'default', anyOnline && p.offline && 'offline'].filter(Boolean).join(', ');
-    // A vanished saved queue is named in the note below; either way exactly one
-    // option comes back marked, so nothing is left to the browser's ordering.
-    const chosen = usable ? p.name === saved : p.name === fallback;
-    return `<option value="${escHtml(p.name)}"${chosen ? ' selected' : ''}>${escHtml(p.name)}${tags ? ` (${escHtml(tags)})` : ''}</option>`;
-  }).join('');
+  // Mirrors defaultPrinter() in src/printer.js: physical queues beat virtual
+  // ones so an unplugged physical default is not shadowed by OneNote/PDF.
+  const isVirt = (p) => p.kind === 'virtual'
+    || /microsoft print to pdf|microsoft xps|onenote|fax|pdfcreator|foxit|adobe pdf|cutepdf|pdf24|bullzip|dopdf|send to|save as pdf/i.test(`${p.name || ''} ${p.driver || ''}`)
+    || /^(?:portprompt|file|nul|shrfax|pdf):/i.test(p.port || '');
+  const phys = printers.filter((p) => !isVirt(p));
+  const autoTarget = (phys.find((p) => p.isDefault && !p.offline)
+    || phys.find((p) => !p.offline)
+    || phys.find((p) => p.isDefault)
+    || printers.find((p) => p.isDefault && !p.offline)
+    || printers.find((p) => !p.offline)
+    || printers.find((p) => p.isDefault)
+    || printers[0]).name;
+  loadPrinters._rows = printers;
+  loadPrinters._autoTarget = autoTarget;
+  loadPrinters._spoolerRunning = spoolerRunning;
+  loadPrinters._state = 'ready';
+  S.detectedPrinters = printers;
+  // Preserve open dropdown menu during background live polls, and track
+  // _renderedSig so a deferred DOM update still applies on the next tick.
+  const nextSig = `${autoTarget}|${printers.map(p => `${p.name}:${p.offline ? 1 : 0}:${p.isDefault ? 1 : 0}:${p.port || ''}:${p.kind || ''}:${p.suggestedWidth || ''}`).join(';')}|${spoolerRunning}`;
+  const isPopupOpen = Boolean(silent && select.dataset?.open === '1');
+  if (!silent || nextSig !== loadPrinters._renderedSig) {
+    if (!isPopupOpen) {
+      const selectedTarget = (silent && prevValue && (prevValue === '__auto__' || printers.some((p) => p.name === prevValue)))
+        ? prevValue
+        : (!saved ? '__auto__' : (usable ? saved : autoTarget));
+      // Queue names are user-chosen strings on this machine, so every insertion
+      // goes through escHtml, value attribute and label alike.
+      const autoOption = `<option value="__auto__"${selectedTarget === '__auto__' ? ' selected' : ''}>Automatic (Windows default: ${escHtml(autoTarget)})</option>`;
+      select.innerHTML = autoOption + printers.map((p) => {
+        const tags = [p.port, p.isDefault && 'default', anyOnline && p.offline && 'offline'].filter(Boolean).join(', ');
+        const chosen = selectedTarget === p.name;
+        return `<option value="${escHtml(p.name)}"${chosen ? ' selected' : ''}>${escHtml(p.name)}${tags ? ` (${escHtml(tags)})` : ''}</option>`;
+      }).join('');
+      if (silent && (prevValue === '__auto__' || printers.some((p) => p.name === prevValue)) && (wasDirty || !usable)) {
+        select.value = selectedTarget;
+      }
+      loadPrinters._renderedSig = nextSig;
+    }
+  }
   select.disabled = false;
+  if (select.dataset) select.dataset.loaded = '1';
   if (missing) note.textContent = `Saved printer "${saved}" is not installed here. Pick one and save.`;
+  updatePrinterAvailabilityUi();
+  if ((!silent || nextSig !== (loadPrinters._lastPreviewSig || '')) && document.getElementById('settings-paper-width')?.value === 'auto' && typeof loadReceiptPreview === 'function') {
+    loadPrinters._lastPreviewSig = nextSig;
+    loadReceiptPreview();
+  }
+}
+
+export function updatePrinterAvailabilityUi() {
+  const badge = document.getElementById('settings-printer-status');
+  const hint = document.getElementById('settings-printer-hint');
+  const setBadge = (state, text) => {
+    if (!badge) return;
+    badge.textContent = text;
+    if (badge.dataset) badge.dataset.state = state;
+  };
+  const inferPrinter = (r) => {
+    if (!r) return null;
+    const name = String(r.name || '');
+    const driver = String(r.driver || '');
+    const port = String(r.port || '');
+    const isVirtual = r.kind === 'virtual' || /microsoft print to pdf|microsoft xps|onenote|fax|pdfcreator|foxit|adobe pdf|cutepdf|pdf24|bullzip|dopdf|send to|save as pdf/i.test(`${name} ${driver}`) || /^(?:portprompt|file|nul|shrfax|pdf):/i.test(port);
+    const isThermal = !isVirtual && (r.kind === 'thermal' || /thermal|pos-?\d|pos\s*printer|xp-?\d|xprinter|epson\s*tm|tm-t|tm-m|tm-u|star\s*tsp|bixolon|rongta|gprinter|munbyn|niimbot|zywell|hprt|sewoo|citizen\s*ct|sunmi|elgin|bematech|goojprt|peripage|phomemo|zjiang|58mm|80mm|76mm|receipt|esc\/?pos|generic\s*\/\s*text/i.test(`${name} ${driver}`));
+    const isDesktop = !isVirtual && !isThermal && /\b(hp|hewlett|laserjet|deskjet|officejet|envy|smart\s*tank|canon|pixma|imageclass|maxify|epson\s*(?:l\d|m\d|et-|ecotank|workforce)|brother|hl-|mfc-|dcp-|samsung|xerox|ricoh|kyocera|lexmark|pantum|inkjet|laser|pcl|postscript)\b/i.test(`${name} ${driver}`);
+    const kind = r.kind || (isVirtual ? 'virtual' : (isThermal ? 'thermal' : 'standard'));
+    const suggestedWidth = r.suggestedWidth || ((kind === 'virtual' || isDesktop) ? 'a4' : (/\b58\b|58mm|pos-?58|xp-?58/i.test(`${name} ${driver}`) ? '58mm' : (/\b76\b|76mm|tm-u/i.test(`${name} ${driver}`) ? '76mm' : '80mm')));
+    const recommendedMode = r.recommendedMode || (kind === 'thermal' ? 'escpos' : ((kind === 'virtual' || isDesktop) ? 'browser' : 'escpos'));
+    return { ...r, kind, suggestedWidth, recommendedMode };
+  };
+  const syncAutoOptionLabels = (row, resolvedMode, resolvedWidth) => {
+    const modeSelect = document.getElementById('settings-print-mode');
+    const modeAutoOpt = modeSelect?.querySelector?.('option[value="auto"]');
+    if (modeAutoOpt) {
+      if (!row) modeAutoOpt.textContent = 'Auto (detect printer)';
+      else modeAutoOpt.textContent = resolvedMode === 'browser' ? 'Auto: OS / Browser Driver' : 'Auto: Direct Thermal (ESC/POS)';
+    }
+    const widthSelect = document.getElementById('settings-paper-width');
+    const widthAutoOpt = widthSelect?.querySelector?.('option[value="auto"]');
+    if (widthAutoOpt) {
+      const labels = { '58mm': '58mm thermal', '76mm': '76mm roll', '80mm': '80mm thermal', a5: 'A5 sheet', a4: 'A4 sheet' };
+      widthAutoOpt.textContent = row ? `Auto (${labels[resolvedWidth] || resolvedWidth})` : 'Auto (match printer)';
+    }
+  };
+  const st = loadPrinters._state || 'loading';
+  if (st === 'loading') {
+    syncAutoOptionLabels(null, 'escpos', '80mm');
+    return setBadge('checking', 'Checking...');
+  }
+  if (st === 'error') {
+    syncAutoOptionLabels(null, 'escpos', '80mm');
+    return setBadge('error', 'Spooler unavailable');
+  }
+  if (st === 'empty') {
+    syncAutoOptionLabels(null, 'browser', 'a4');
+    return setBadge('none', 'No printer detected · OS/PDF ready');
+  }
+  const select = document.getElementById('settings-printer');
+  const rows = loadPrinters._rows || [];
+  const raw = select?.value || '';
+  const targetName = (!raw || raw === '__auto__') ? (loadPrinters._autoTarget || '') : raw;
+  const saved = S.shopSettings.printer_name || '';
+  if (saved && !rows.some((p) => p.name === saved) && select?.dataset?.dirty !== '1' && raw === (loadPrinters._autoTarget || '')) {
+    syncAutoOptionLabels(null, 'escpos', '80mm');
+    return setBadge('missing', 'Saved printer not installed');
+  }
+  const rawRow = rows.find((p) => p.name === targetName);
+  if (!rawRow) {
+    syncAutoOptionLabels(null, 'escpos', '80mm');
+    return setBadge('missing', 'Not installed');
+  }
+  const row = inferPrinter(rawRow);
+  S.detectedPrinter = row;
+  const widthSelectEl = document.getElementById('settings-paper-width');
+  const rawPaperWidth = widthSelectEl?.value || S.shopSettings.receipt_paper_width || '80mm';
+  const effectiveWidth = rawPaperWidth === 'auto' ? row.suggestedWidth : rawPaperWidth;
+  const printMode = document.getElementById('settings-print-mode')?.value || S.shopSettings.print_mode || 'auto';
+  const isSheet = effectiveWidth === 'a4' || effectiveWidth === 'a5';
+  const resolvedAutoMode = (isSheet || row.recommendedMode === 'browser') ? 'browser' : 'escpos';
+  const viaDriver = printMode === 'browser' || (printMode === 'auto' && resolvedAutoMode === 'browser');
+  syncAutoOptionLabels(row, resolvedAutoMode, row.suggestedWidth);
+
+  const spoolerRunning = loadPrinters._spoolerRunning !== false && row.spoolerRunning !== false;
+  if (hint) {
+    if (!spoolerRunning) {
+      hint.textContent = row.offlineReason?.toLowerCase().includes('not connected')
+        ? 'Printer is unplugged and Windows Print Spooler is stopped. Reconnect USB/power or switch Print method to OS / Browser Driver.'
+        : 'Windows Print Spooler is stopped. Start the Print Spooler service for Direct Thermal, or use OS / Browser Driver.';
+    } else if (row.offline) {
+      hint.textContent = 'Printer is not connected or powered off. Plug it in and status updates automatically.';
+    } else if (row.kind === 'thermal' && printMode === 'browser') {
+      hint.textContent = 'Thermal printer detected. Switch Print method to Auto or Direct Thermal (ESC/POS) for sharp receipts.';
+    } else if (row.recommendedMode === 'browser' && printMode === 'escpos') {
+      hint.textContent = 'Desktop/PDF printer detected. Switch Print method to Auto or OS / Browser Driver.';
+    } else {
+      hint.textContent = viaDriver
+        ? 'Routing via OS / Browser Driver (crisp desktop, A4/A5, or PDF layout).'
+        : `Direct Thermal (ESC/POS) active for ${row.suggestedWidth} thermal receipts.`;
+    }
+  }
+
+  if (!spoolerRunning) {
+    const offLabel = row.offlineReason?.toLowerCase().includes('not connected') ? 'Offline · Not connected' : 'Offline · Spooler stopped';
+    return setBadge('error', offLabel);
+  }
+  if (row.offline) {
+    const reason = row.offlineReason && row.offlineReason !== 'Printer offline' ? row.offlineReason : 'Not connected';
+    return setBadge('offline', viaDriver ? `Offline · ${reason} (OS driver)` : `Offline · ${reason}`);
+  }
+  const kindText = viaDriver
+    ? (row.kind === 'virtual' ? 'Virtual / PDF' : 'OS / Browser Driver')
+    : (row.kind === 'thermal' ? 'Direct Thermal (ESC/POS)' : (row.kindLabel || 'Printer'));
+  return setBadge('available', `Available · ${kindText}`);
 }
 
 // Paper preview in Settings > Printing: the server renders the same slip
@@ -1153,26 +1297,72 @@ export async function loadPrinters() {
 export async function loadReceiptPreview() {
   const pre = document.getElementById('settings-receipt-preview');
   if (!pre) return;
+  const seq = (loadReceiptPreview._seq = (loadReceiptPreview._seq || 0) + 1);
+  const template = document.getElementById('settings-template')?.value || 'standard';
+  const itemRowsEl = document.getElementById('settings-item-rows');
+  if (itemRowsEl) itemRowsEl.disabled = template === 'grid';
+  const select = document.getElementById('settings-printer');
+  const rawPrinter = select?.value || '';
+  const targetName = (!rawPrinter || rawPrinter === '__auto__') ? (loadPrinters._autoTarget || S.shopSettings?.printer_name || '') : rawPrinter;
+  const targetRow = (loadPrinters._rows || []).find((p) => p.name === targetName);
+  const rawWidth = document.getElementById('settings-paper-width')?.value || '80mm';
   const body = {
-    template: document.getElementById('settings-template')?.value || 'standard',
-    item_rows: document.getElementById('settings-item-rows')?.value || 'auto',
-    paper_width: document.getElementById('settings-paper-width')?.value || '80mm',
+    template,
+    item_rows: itemRowsEl?.value || 'auto',
+    paper_width: rawWidth,
+    printer_name: targetName,
+    printer_driver: targetRow?.driver || '',
+    printer_port: targetRow?.port || '',
   };
-  const widthBadge = document.getElementById('printing-width-badge');
-  if (widthBadge) {
-    widthBadge.textContent = body.paper_width === '58mm' ? '58mm · 32 col' : '80mm · 48 col';
+  const storeFieldMap = {
+    gcash_name: 'settings-gcash-name',
+    shop_address: 'settings-shop-address',
+    gcash_number: 'settings-gcash-number',
+    warranty_days: 'settings-warranty-days',
+    warranty_policy_text: 'settings-warranty-policy',
+    shop_footer_note: 'settings-footer-note',
+    business_type: 'settings-business-type',
+  };
+  for (const [key, id] of Object.entries(storeFieldMap)) {
+    const el = document.getElementById(id);
+    if (el && typeof el.value === 'string') body[key] = el.value;
   }
+  const updateBadge = (w) => {
+    const paperKey = ['58mm', '76mm', '80mm', 'a5', 'a4'].includes(w) ? w : '80mm';
+    if (pre.dataset) pre.dataset.paper = paperKey;
+    const caption = document.getElementById('receipt-preview-caption');
+    if (caption) {
+      caption.textContent = (paperKey === 'a4' || paperKey === 'a5')
+        ? 'Live sheet layout preview (OS / Browser Driver).'
+        : 'Live thermal roll layout for a sample sale.';
+    }
+    const widthBadge = document.getElementById('printing-width-badge');
+    if (!widthBadge) return;
+    const badgeLabels = {
+      '58mm': '58mm · 32 col',
+      '76mm': '76mm · 42 col',
+      '80mm': '80mm · 48 col',
+      a5: 'A5 · Half page',
+      a4: 'A4 · Full page',
+    };
+    const label = badgeLabels[paperKey] || '80mm · 48 col';
+    widthBadge.textContent = rawWidth === 'auto' ? `Auto · ${label}` : label;
+  };
+  updateBadge(rawWidth === 'auto' ? (targetRow?.suggestedWidth || '80mm') : rawWidth);
   try {
     const res = await fetch('/api/receipt/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    if (seq !== loadReceiptPreview._seq) return;
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || 'Preview failed');
     }
-    const { lines } = await res.json();
+    const { lines, resolved_width } = await res.json();
+    if (seq !== loadReceiptPreview._seq) return;
+    if (resolved_width) updateBadge(resolved_width);
     // Every line is one block span, and no '\n' joins them: a display:block
     // element already breaks the line, so joining with a newline rendered
     // centered and wide rows with blank lines the roll never prints. Empty
@@ -1182,6 +1372,7 @@ export async function loadReceiptPreview() {
       return `<span class="${cls}">${escHtml(l.text) || '\u00a0'}</span>`;
     }).join('');
   } catch (err) {
+    if (seq !== loadReceiptPreview._seq) return;
     pre.textContent = err.message;
   }
 }
@@ -1221,7 +1412,7 @@ export function openSettingsModal(targetTab = 'store') {
   if (syncUrlInput) {
     syncUrlInput.value = S.shopSettings.sync_url || DEFAULT_CLOUD_URL;
   }
-  syncCloudUi();
+  if (targetTab !== 'cloud') syncCloudUi();
   const pairCodeInput = document.getElementById('settings-pair-code');
   if (pairCodeInput) pairCodeInput.value = '';
   if (document.getElementById('settings-current-pin')) document.getElementById('settings-current-pin').value = '';
@@ -1240,8 +1431,11 @@ export function openSettingsModal(targetTab = 'store') {
   // Auto-print seg mirrors the shared key (the receipt slip's checkbox is the
   // other door to the same switch). Mirrors pos.js autoPrintEnabled().
   const autoprintOn = localStorage.getItem('techparts_autoprint') !== '0';
-  document.querySelectorAll('[data-action="autoprint-set"]').forEach(b =>
-    b.classList.toggle('is-active', (b.dataset.on === '1') === autoprintOn));
+  document.querySelectorAll('[data-action="autoprint-set"]').forEach(b => {
+    const active = (b.dataset.on === '1') === autoprintOn;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
 
   // Re-enumerate the queues on every open: USB printers come and go between
   // the last save and this visit, and the read is cheap.
@@ -1257,6 +1451,37 @@ export function openSettingsModal(targetTab = 'store') {
     setupBanner.classList.toggle('hidden', !S.shopSettings.pin_change_required);
   }
   openModal('modal-settings');
+  if (targetTab === 'printing') startPrinterMonitor();
+  else stopPrinterMonitor();
+}
+
+let printerMonitorTimer = null;
+
+export function isPrintingPaneVisible() {
+  const modal = document.getElementById('modal-settings');
+  const pane = document.querySelector('[data-settings-pane="printing"]');
+  return Boolean(modal && !modal.classList.contains('hidden') && pane && !pane.classList.contains('hidden'));
+}
+
+export function stopPrinterMonitor() {
+  if (printerMonitorTimer) {
+    clearTimeout(printerMonitorTimer);
+    printerMonitorTimer = null;
+  }
+}
+
+export function startPrinterMonitor() {
+  stopPrinterMonitor();
+  if (!isPrintingPaneVisible()) return;
+  const scheduleNext = () => {
+    printerMonitorTimer = setTimeout(async () => {
+      printerMonitorTimer = null;
+      if (!isPrintingPaneVisible()) return;
+      if (!document.hidden) await loadPrinters({ silent: true });
+      if (isPrintingPaneVisible()) scheduleNext();
+    }, 3500);
+  };
+  scheduleNext();
 }
 
 export function handleQrFileUpload(event) {
@@ -1298,19 +1523,25 @@ export async function saveShopSettings(e) {
   let gcash_qr_url = document.getElementById('settings-gcash-qr').value.trim();
   gcash_qr_url = cleanQrPath(gcash_qr_url);
   const receipt_paper_width = document.getElementById('settings-paper-width').value;
+  const print_mode = document.getElementById('settings-print-mode')?.value || 'auto';
   const receipt_template = document.getElementById('settings-template')?.value || 'standard';
   const receipt_item_rows = document.getElementById('settings-item-rows')?.value || 'auto';
-  // Reads '' while the picker is loading, failed or found nothing. The spread
-  // below drops the field entirely unless the operator actually moved the
-  // selection, so an unrelated save never pays for a queue enumeration.
-  const printer_name = document.getElementById('settings-printer')?.value || '';
+  const printerEl = document.getElementById('settings-printer');
+  const rawPrinter = printerEl && !printerEl.disabled ? (printerEl.value || '') : '';
+  const storedPrinter = S.shopSettings.printer_name || '';
+  const nextPrinter = rawPrinter === '__auto__' ? '' : rawPrinter;
+  const printingVisible = Boolean(
+    typeof document.querySelector === 'function'
+    && !document.querySelector('[data-settings-pane="printing"]')?.classList?.contains('hidden')
+  );
+  const shouldSendPrinter = Boolean(rawPrinter)
+    && nextPrinter !== storedPrinter
+    && (printerEl?.dataset?.loaded !== '1' || printerEl?.dataset?.dirty === '1' || printingVisible);
   const warranty_days = document.getElementById('settings-warranty-days').value.trim() || '7';
   const settle_elevation_threshold = document.getElementById('settings-settle-threshold').value.trim() || '500';
   // The exceptions report's materiality line had a code path and no screen;
   // this is its reader, so the value is no longer API-only.
   const shift_variance_threshold = document.getElementById('settings-shift-variance')?.value.trim() || '50';
-  const default_retail_markup_pct = document.getElementById('settings-default-retail-markup')?.value.trim() || '50';
-  const default_wholesale_markup_pct = document.getElementById('settings-default-wholesale-markup')?.value.trim() || '20';
   const business_type = document.getElementById('settings-business-type')?.value || 'hybrid';
   const enable_service_bench = document.getElementById('settings-enable-service-bench')?.checked ? '1' : '0';
   const enable_fractional_qty = document.getElementById('settings-enable-fractional-qty')?.checked ? '1' : '0';
@@ -1331,13 +1562,12 @@ export async function saveShopSettings(e) {
         gcash_number,
         gcash_qr_url,
         receipt_paper_width,
+        print_mode,
         receipt_template,
         receipt_item_rows,
         warranty_days,
         settle_elevation_threshold,
         shift_variance_threshold,
-        default_retail_markup_pct,
-        default_wholesale_markup_pct,
         business_type,
         enable_service_bench,
         enable_fractional_qty,
@@ -1346,13 +1576,7 @@ export async function saveShopSettings(e) {
         shop_footer_note,
         sync_url,
         ...(syncTokenReplacement ? { sync_token: syncTokenReplacement } : {}),
-        // An unchanged queue name and a never-loaded picker both leave the field
-        // off the wire. The server validates printer_name by enumerating the
-        // queues again, and that read can fail or burn its 15 s timeout, which
-        // would answer 400/502 and skip this whole settings transaction over an
-        // edit nobody made to the printer. S.shopSettings is replaced by every
-        // settings response, so the stored side of the comparison stays current.
-        ...(printer_name && printer_name !== (S.shopSettings.printer_name || '') ? { printer_name } : {})
+        ...(shouldSendPrinter ? { printer_name: nextPrinter } : {})
       })
     });
 
@@ -1372,6 +1596,7 @@ export async function saveShopSettings(e) {
       refreshProfileViews();
     }
     enforcePinSetup();
+    stopPrinterMonitor();
     closeModal('modal-settings');
     showToast('Settings saved', 'success');
   } catch (err) {
@@ -1579,10 +1804,10 @@ export async function submitRecoveryPasswordChange() {
 // ponytail: inline styles instead of new CSS classes — five one-off tones.
 const LICENSE_CHIP_STYLES = {
   trial: '',
-  monthly: 'color:var(--info);border-color:color-mix(in oklab,var(--info) 34%,transparent)',
-  yearly: 'color:var(--pos);border-color:color-mix(in oklab,var(--pos) 34%,transparent)',
-  lifetime: 'color:var(--txt-2);border-color:color-mix(in oklab,var(--txt-2) 30%,transparent)',
-  expired: 'color:var(--danger);border-color:color-mix(in oklab,var(--danger) 34%,transparent)'
+  monthly: 'color:var(--info);border-color:var(--line);border-color:color-mix(in oklab,var(--info) 34%,transparent)',
+  yearly: 'color:var(--pos);border-color:var(--line);border-color:color-mix(in oklab,var(--pos) 34%,transparent)',
+  lifetime: 'color:var(--txt-2);border-color:var(--line);border-color:color-mix(in oklab,var(--txt-2) 30%,transparent)',
+  expired: 'color:var(--danger);border-color:var(--line);border-color:color-mix(in oklab,var(--danger) 34%,transparent)'
 };
 
 export function licenseChipText(data) {
@@ -1678,25 +1903,7 @@ export async function copyMachineId(btnEl) {
     showToast('Machine ID is still loading', 'warning');
     return;
   }
-  let copied = false;
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(mid);
-      copied = true;
-    } catch (_) {}
-  }
-  if (!copied) {
-    const ta = document.createElement('textarea');
-    ta.value = mid;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, mid.length);
-    try { copied = document.execCommand('copy'); } catch (_) {}
-    ta.remove();
-  }
+  const copied = await copyTextSafe(mid);
   if (copied) {
     if (btnEl) {
       const prev = btnEl.innerHTML;
@@ -1909,6 +2116,101 @@ export async function submitSettingsLicenseActivation() {
 // MANAGER PIN AUTHENTICATION
 // -------------------------------------------------------------
 
+const FIRST_RUN_PROFILES = [
+  ['phone', 'profile.phone_title', 'Phone Repair', 'profile.phone_desc', 'Repair bench, claim stubs, and whole-unit parts inventory.'],
+  ['pc', 'profile.pc_title', 'PC & Electronics', 'profile.pc_desc', 'Repair bench, claim stubs, and serial number tracking.'],
+  ['grocery', 'profile.grocery_title', 'Grocery & Market', 'profile.grocery_desc', 'Fast counter checkout with decimal weights (kg, L); bench hidden.'],
+  ['retail', 'profile.retail_title', 'General Retail', 'profile.retail_desc', 'Counter barcode and SKU sales; repair bench hidden.'],
+  ['service', 'profile.service_title', 'Service / Labor', 'profile.service_desc', 'Repair bench, service tickets, and labor billing.'],
+  ['hybrid', 'profile.hybrid_title', 'Hybrid (All Active)', 'profile.hybrid_desc', 'All modules enabled: repair bench, decimal qty, and serials.']
+];
+
+export function promptFirstRunStoreProfile() {
+  if (typeof document === 'undefined' || !document.body) return Promise.resolve(null);
+  const current = S.shopSettings?.business_type || 'hybrid';
+  let modal = document.getElementById('modal-setup-profile');
+  if (!modal) {
+    document.body.insertAdjacentHTML('beforeend', `
+      <div id="modal-setup-profile" class="modal-backdrop fixed inset-0 z-[96] flex items-center justify-center hidden p-4"
+        role="dialog" aria-modal="true" aria-labelledby="setup-profile-title">
+        <div class="modal-card w-full max-w-lg">
+          <div class="modal-card__head">
+            <h3 id="setup-profile-title" class="modal-card__title">
+              <i class="ph ph-storefront w-4 h-4 text-[var(--accent)]"></i> <span data-i18n="profile.setup_title">${escHtml(t('profile.setup_title', 'Choose Your Store Profile'))}</span>
+            </h3>
+            <button type="button" id="setup-profile-x" class="modal-card__x" aria-label="Close">
+              <i class="ph ph-x w-4 h-4"></i>
+            </button>
+          </div>
+          <form id="form-setup-profile" class="modal-card__body space-y-3">
+            <p class="foot-note" data-i18n="profile.setup_hint">${escHtml(t('profile.setup_hint', 'Pick how your store operates. You can switch profiles anytime from the top bar or Settings.'))}</p>
+            <div id="setup-profile-options" class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              ${FIRST_RUN_PROFILES.map(([id, titleKey, title, descKey, desc]) => `
+                <label class="flex items-start gap-2.5 p-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] cursor-pointer min-h-[44px] hover:border-[var(--accent)]">
+                  <input type="radio" name="setup-profile-choice" value="${escHtml(id)}" class="mt-0.5 shrink-0">
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-xs font-semibold text-[var(--txt)]" data-i18n="${titleKey}">${escHtml(t(titleKey, title))}</span>
+                    <span class="block text-[11px] leading-snug text-[var(--txt-3)]" data-i18n="${descKey}">${escHtml(t(descKey, desc))}</span>
+                  </span>
+                </label>`).join('')}
+            </div>
+            <div class="modal-card__foot px-0 pb-0 pt-1">
+              <button type="button" id="setup-profile-skip" class="btn-quiet" data-i18n="profile.keep_current">${escHtml(t('profile.keep_current', 'Keep Current'))}</button>
+              <button type="submit" id="setup-profile-apply" class="btn-primary" data-i18n="profile.apply_btn">${escHtml(t('profile.apply_btn', 'Apply Profile'))}</button>
+            </div>
+          </form>
+        </div>
+      </div>`);
+    modal = document.getElementById('modal-setup-profile');
+  }
+
+  const radios = modal.querySelectorAll('input[name="setup-profile-choice"]');
+  radios.forEach(r => { r.checked = (r.value === current); });
+
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      S.setupProfileResolveFn = null;
+      closeModal('modal-setup-profile');
+      resolve(val);
+    };
+    S.setupProfileResolveFn = finish;
+
+    const form = document.getElementById('form-setup-profile');
+    const skipBtn = document.getElementById('setup-profile-skip');
+    const xBtn = document.getElementById('setup-profile-x');
+
+    modal.onkeydown = e => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        finish(null);
+      }
+    };
+    if (xBtn) xBtn.onclick = () => finish(null);
+    if (skipBtn) skipBtn.onclick = () => finish(null);
+    if (form) {
+      form.onsubmit = async e => {
+        e.preventDefault();
+        const picked = modal.querySelector('input[name="setup-profile-choice"]:checked')?.value || current;
+        const applyBtn = document.getElementById('setup-profile-apply');
+        if (applyBtn) applyBtn.disabled = true;
+        try {
+          if (picked && picked !== (S.shopSettings?.business_type || 'hybrid')) {
+            await switchActiveBusinessProfile(picked);
+          }
+          finish(picked);
+        } finally {
+          if (applyBtn) applyBtn.disabled = false;
+        }
+      };
+    }
+
+    openModal('modal-setup-profile');
+  });
+}
+
 // Every fresh install ships with PIN 1234, so a shop that never visits Settings would
 // run forever with a PIN that is printed in the manual. Block the app until it changes.
 export function enforcePinSetup() {
@@ -1968,6 +2270,9 @@ export function skipPinSetup() {
   document.getElementById('pin-setup-overlay')?.classList.add('hidden');
   syncAppInert();
   showToast('Setup skipped. You can configure shop name and PIN anytime in Settings.', 'info');
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('tp:pin-setup-done'));
+  }
 }
 
 export async function submitPinSetup() {
@@ -2112,6 +2417,10 @@ export async function submitPinSetup() {
     document.getElementById('pin-setup-overlay')?.classList.add('hidden');
     syncAppInert();
     showToast('Shop configured successfully! Ready for sales.', 'success');
+    await promptFirstRunStoreProfile();
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('tp:pin-setup-done'));
+    }
   } catch (err) {
     fail('Could not reach the server.');
   } finally {

@@ -455,7 +455,6 @@ dbTest('topbar quick profile switcher and zero-scroll inventory table CSS exist'
   assert.ok(auth.includes("S.shopSettings?.pin_change_required"), 'the factory-PIN refusal opens PIN setup from client state');
   assert.ok(!auth.includes('factory_pin_required'), 'the dead server code reference stays gone');
   assert.ok(auth.includes("t('profile.switched'") && auth.includes("t('profile.switch_failed'"), 'the switch toasts are translated');
-  assert.ok(auth.includes("t('settings.markup_example'"), 'the markup preview sentence is translated');
   assert.match(auth, /export async function switchActiveBusinessProfile/);
   assert.ok(auth.includes('m.loadDashboardData?.()'), 'dashboard reload uses loadDashboardData');
   assert.ok(invSource.includes('function getVisibleSelectedIds()'), 'bulk operations use visible-profile selection helper');

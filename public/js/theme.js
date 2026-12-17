@@ -43,6 +43,19 @@ function writeAppearance(app) {
   try { localStorage.setItem('techparts_appearance', JSON.stringify(app)); } catch (_) {}
 }
 
+function mixHex(a, b, t) {
+  const parse = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const [r1, g1, b1] = parse(a);
+  const [r2, g2, b2] = parse(b);
+  const ch = (x, y) => Math.round(x * t + y * (1 - t)).toString(16).padStart(2, '0');
+  return `#${ch(r1, r2)}${ch(g1, g2)}${ch(b1, b2)}`;
+}
+
+function hexRgba(hex, alpha) {
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 export function applyAppearance(app = readAppearance()) {
   const root = document.documentElement;
 
@@ -58,15 +71,16 @@ export function applyAppearance(app = readAppearance()) {
   const a = ACCENTS[app.accent] || ACCENTS.blue;
   const light = !root.classList.contains('dark');
   // Dim panels are lighter than Dark's, so accent text is lifted to stay >= 4.5:1.
-  const hiDark = app.mode === 'dim' ? `color-mix(in srgb, ${a.hi} 65%, #fff)` : a.hi;
+  // Computed in JS (not color-mix) so Edge 92 receives valid hex/rgba tokens.
+  const hiDark = app.mode === 'dim' ? mixHex(a.hi, '#ffffff', 0.65) : a.hi;
   root.style.setProperty('--accent', light ? a.lo : a.base);
-  root.style.setProperty('--accent-hi', light ? `color-mix(in oklab, ${a.lo} 80%, #000)` : hiDark);
+  root.style.setProperty('--accent-hi', light ? mixHex(a.lo, '#000000', 0.8) : hiDark);
   root.style.setProperty('--accent-lo', a.lo);
   root.style.setProperty('--accent-ink', light ? '#ffffff' : a.ink);
   root.style.setProperty('--accent-vivid', a.base);
   const tint = light ? a.lo : a.base;
-  root.style.setProperty('--accent-soft', `color-mix(in oklab, ${tint} 14%, transparent)`);
-  root.style.setProperty('--accent-line', `color-mix(in oklab, ${tint} 42%, transparent)`);
+  root.style.setProperty('--accent-soft', hexRgba(tint, 0.14));
+  root.style.setProperty('--accent-line', hexRgba(tint, 0.42));
 
   const scale = VALID_SCALES.includes(String(app.fontScale)) ? String(app.fontScale) : '1';
   root.style.setProperty('--font-scale', scale);

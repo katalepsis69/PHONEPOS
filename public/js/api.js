@@ -2,14 +2,21 @@ import { S } from './state.js';
 import { checkLicenseStatus, clearSession, renderLoginGate } from './auth.js';
 
 // Pre-Edge 92 and plain HTTP LAN access lack crypto.randomUUID().
-if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function' && typeof crypto.getRandomValues === 'function') {
-  crypto.randomUUID = () => {
-    const b = crypto.getRandomValues(new Uint8Array(16));
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    const h = [...b].map(x => x.toString(16).padStart(2, '0'));
-    return `${h.slice(0, 4).join('')}-${h.slice(4, 6).join('')}-${h.slice(6, 8).join('')}-${h.slice(8, 10).join('')}-${h.slice(10).join('')}`;
-  };
+if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function') {
+  if (typeof crypto.getRandomValues === 'function') {
+    crypto.randomUUID = () => {
+      const b = crypto.getRandomValues(new Uint8Array(16));
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const h = [...b].map(x => x.toString(16).padStart(2, '0'));
+      return `${h.slice(0, 4).join('')}-${h.slice(4, 6).join('')}-${h.slice(6, 8).join('')}-${h.slice(8, 10).join('')}-${h.slice(10).join('')}`;
+    };
+  } else {
+    crypto.randomUUID = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+      const r = (Math.random() * 16) | 0;
+      return (c === 'x' ? r : ((r & 0x3) | 0x8)).toString(16);
+    });
+  }
 }
 
 // ponytail: one fetch wrapper beats editing ~26 call sites with identical 402 handling.
@@ -59,8 +66,8 @@ window.fetch = async (...args) => {
         return el && !el.classList.contains('hidden');
       });
     const msg = hadSession
-      ? 'Your session ended — please log in again'
-      : 'Login required — select your role and enter PIN';
+      ? 'Your session ended: please log in again'
+      : 'Login required: select your role and enter PIN';
     if (!S.loginGateRendering && (!anyGateVisible || hadSession)) {
       S.loginGateRendering = true;
       try { await renderLoginGate(msg); }
@@ -74,5 +81,5 @@ window.fetch = async (...args) => {
 
 // Late-arriving 401s after a gate render finished: refresh roster once more.
 function renderLoginGateSoon() {
-  renderLoginGate('Your session ended — please log in again').catch(() => {});
+  renderLoginGate('Your session ended: please log in again').catch(() => {});
 }
