@@ -1,0 +1,58 @@
+# Node dependencies
+node_modules/
+
+# Vendor signing keys & private assets (never commit, never ship)
+vendor-private-key.pem
+*.pem
+
+# Build outputs and release archives
+dist/
+release/
+publish/
+build/
+*.zip
+*.7z
+*.tar.gz
+*.exe
+
+# Live shop data, logs & backups
+data/
+backups/
+*.db
+*.db-shm
+*.db-wal
+pos-crash.log
+pos-server.log
+pos-server.log.*
+browser-profile/
+gui-test-screenshots/
+cloud/data/
+
+# In-app updater staging files
+apply_update.cmd
+TechPartsPOS_update.exe
+
+# Agent skills, tool metadata & planning docs
+.superpowers/
+.kilo/
+.kilocode/
+.zcode/
+.zcodeignore
+.claude/
+.qoder/
+.freebuff/
+skills-lock.json
+scratch/
+.vs/
+.vscode/
+.idea/
+.editorconfig
+.gitattributes
+
+# Temporary, log, and OS files
+*.tmp
+*.log
+*.bak
+Thumbs.db
+Desktop.ini
+.DS_Store
